@@ -28,10 +28,11 @@ export class WikiGraphRenderer {
 
   setData({ nodes = [], edges = [] }) {
     const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
     const w = Math.max(480, rect.width || 800);
     const h = Math.max(380, rect.height || 520);
-    this.canvas.width = w * window.devicePixelRatio;
-    this.canvas.height = h * window.devicePixelRatio;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
     this.w = w;
     this.h = h;
 

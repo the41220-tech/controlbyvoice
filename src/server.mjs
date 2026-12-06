@@ -348,9 +348,10 @@ function serveStatic(req, res, pathname) {
     target = path.join(CONFIG.publicDir, 'index.html');
   }
   const ext = path.extname(target).toLowerCase();
+  const isProd = process.env.NODE_ENV === 'production';
   res.writeHead(200, {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    'Cache-Control': (!isProd || ext === '.html' || ext === '.js') ? 'no-cache' : 'public, max-age=300',
   });
   fs.createReadStream(target).pipe(res);
 }
@@ -370,6 +371,11 @@ export async function startServer(port = CONFIG.port) {
     try {
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       if (urlObj.pathname.startsWith('/api/')) {
+        res.on('finish', () => {
+          if (urlObj.pathname !== '/api/events') {
+            console.log(`[API] ${req.method} ${urlObj.pathname}${urlObj.search} -> ${res.statusCode}`);
+          }
+        });
         await handleApi(req, res, urlObj);
       } else {
         serveStatic(req, res, urlObj.pathname);

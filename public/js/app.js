@@ -519,14 +519,15 @@ function resolveWikilinkAndOpen(targetName) {
     (f) => f.name.toLowerCase() === lower || f.path.toLowerCase() === `${lower}.md`
   );
   if (match) {
-    switchTab('wiki');
+    state.currentWikiPath = match.path;
+    switchTab('wiki', { skipAutoOpen: true });
     openWikiDocument(match.path);
   } else {
     // Karpathy LLM Wiki forward-link creation!
     const newPath = `wiki/memos/${targetName}.md`;
     state.currentWikiPath = newPath;
     state.currentWikiContent = `# ${targetName}\n\n새로 연결된 위키 문서입니다.\n`;
-    switchTab('wiki');
+    switchTab('wiki', { skipAutoOpen: true });
     document.getElementById('label-current-wiki-path').textContent = newPath;
     document.getElementById('container-wiki-rendered').style.display = 'none';
     const editor = document.getElementById('textarea-wiki-editor');
@@ -660,23 +661,29 @@ function renderDelegationsView() {
 // --- Graph View ---
 let graphRenderer = null;
 async function loadAndRenderGraph() {
-  const data = await apiFetch('/api/wiki/graph');
-  if (!graphRenderer) {
-    graphRenderer = new WikiGraphRenderer(
-      document.getElementById('wiki-graph-canvas'),
-      (node) => {
-        if (node.path) {
-          switchTab('wiki');
-          openWikiDocument(node.path);
-        }
+  try {
+    const data = await apiFetch('/api/wiki/graph');
+    requestAnimationFrame(() => {
+      if (!graphRenderer) {
+        graphRenderer = new WikiGraphRenderer(
+          document.getElementById('wiki-graph-canvas'),
+          (node) => {
+            if (node.path) {
+              switchTab('wiki', { skipAutoOpen: true });
+              openWikiDocument(node.path);
+            }
+          }
+        );
       }
-    );
+      graphRenderer.setData(data);
+    });
+  } catch (err) {
+    showToast(`그래프 로드 오류: ${err.message}`);
   }
-  graphRenderer.setData(data);
 }
 
 // --- Navigation & Global Refresh ---
-function switchTab(tabName) {
+function switchTab(tabName, { skipAutoOpen = false } = {}) {
   state.activeTab = tabName;
   document.querySelectorAll('.tab-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.tab === tabName);
@@ -684,11 +691,11 @@ function switchTab(tabName) {
   document.querySelectorAll('.view-pane').forEach((p) => {
     p.classList.toggle('active', p.id === `view-${tabName}`);
   });
-  if (tabName === 'wiki') {
+  if (tabName === 'wiki' && !skipAutoOpen) {
     openWikiDocument(state.currentWikiPath);
   } else if (tabName === 'graph') {
     loadAndRenderGraph();
-  } else {
+  } else if (tabName !== 'wiki') {
     graphRenderer?.stop();
   }
 }
@@ -975,13 +982,15 @@ function bindUiEvents() {
     }
     const wp = e.target.closest('[data-wiki-path]');
     if (wp) {
-      switchTab('wiki');
+      state.currentWikiPath = wp.dataset.wikiPath;
+      switchTab('wiki', { skipAutoOpen: true });
       openWikiDocument(wp.dataset.wikiPath);
       return;
     }
     const openBtn = e.target.closest('[data-open-wiki]');
     if (openBtn) {
-      switchTab('wiki');
+      state.currentWikiPath = openBtn.dataset.openWiki;
+      switchTab('wiki', { skipAutoOpen: true });
       openWikiDocument(openBtn.dataset.openWiki);
       return;
     }
@@ -1048,7 +1057,13 @@ function bindUiEvents() {
 }
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (window.location.protocol === 'https:') {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  } else {
+    navigator.serviceWorker.getRegistrations().then((regs) => {
+      regs.forEach((r) => r.unregister());
+    }).catch(() => {});
+  }
 }
 
 bindUiEvents();
