@@ -742,7 +742,8 @@ ${byIntent('REFLECTION')}
 
     const backlinks = {};
     for (const f of files) {
-      const content = this.readWikiFile(f.path) || '';
+      const rawContent = this.readWikiFile(f.path) || '';
+      const content = rawContent.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
       const matches = [...content.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)];
       const seenTargets = new Set();
       for (const m of matches) {
