@@ -1,0 +1,19 @@
+{
+  "name": "controlbyvoice",
+  "version": "1.0.0",
+  "description": "M5Stack BLE Field Recorder -> Real-time STT & Context Router -> Google Drive Karpathy LLM Wiki -> GitHub agy Voice Command Bridge",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "wiki:init-drive": "node scripts/init-drive-wiki.mjs",
+    "agy:list": "node scripts/agy-inbox.mjs list",
+    "agy:sync": "node scripts/agy-inbox.mjs sync",
+    "test": "node --test tests/*.test.mjs",
+    "smoke": "node scripts/smoke-test.mjs"
+  }
+}

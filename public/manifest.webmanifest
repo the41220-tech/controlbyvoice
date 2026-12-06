@@ -1,0 +1,18 @@
+{
+  "name": "ControlByVoice — Trio LLM Wiki & Field Recorder",
+  "short_name": "ControlByVoice",
+  "description": "M5Stack BLE 소형 마이크 브릿지 · 실시간 전사 · Google Drive LLM 위키 스튜디오 · GitHub agy 음성 명령 센터",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F2EB",
+  "theme_color": "#1C222B",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

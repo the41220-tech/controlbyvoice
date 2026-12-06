@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ControlByVoice — Trio LLM Wiki &amp; M5 Field Recorder</title>
+  <meta name="description" content="M5Stack 소형 마이크 Web Bluetooth 브릿지 · 실시간 전사 및 컨텍스트 정체 판별 · Google Drive Karpathy LLM 위키 관리 스튜디오 · GitHub agy 원격 음성 명령 센터" />
+  <meta name="theme-color" content="#1C222B" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+KR:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/index.css" />
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-titles">
+          <h1>ControlByVoice</h1>
+          <div class="brand-subtitle">M5 BLE · Real-Time STT · Trio LLM Wiki · GitHub agy</div>
+        </div>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="telemetry-chip" id="chip-ble-status" title="M5Stack Web Bluetooth 연결 상태">
+          <span class="status-dot" id="dot-ble"></span>
+          <span id="label-ble-status">M5 BLE 미연결</span>
+        </div>
+
+        <a class="telemetry-chip" id="chip-drive-status" href="https://drive.google.com/drive/folders/1P1uSV3WUrcmGRAlKBQV0x1rRw35h4eDW" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
+          <span class="status-dot online" id="dot-drive"></span>
+          <span id="label-drive-status">Drive Trio/ 연동</span>
+        </a>
+
+        <div class="telemetry-chip" id="chip-budget-status" title="이번 달 누적 전사+분류 비용 (월 20,000원 한도)">
+          <span id="label-budget-krw">₩0 / ₩20,000</span>
+          <div class="budget-meter" aria-hidden="true">
+            <div class="budget-meter-fill" id="bar-budget-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <button type="button" class="btn" id="btn-sync-drive" title="Google Drive Trio/와 즉시 동기화">Drive 동기화</button>
+        <button type="button" class="btn" id="btn-toggle-theme" title="야간/주간 필드 테마 전환">야간 모드</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="recorder-deck" aria-label="실시간 현장 녹음 및 M5 BLE 제어">
+    <div class="recorder-panel">
+      <div class="rec-controls">
+        <button type="button" class="btn btn-record" id="btn-record-mic">
+          <span id="label-record-btn">웹/폰 마이크 녹음</span>
+        </button>
+
+        <button type="button" class="btn btn-agy-toggle" id="btn-toggle-agy-mode" title="켜면 녹음본을 GitHub agy 원격 명령으로 강제 지정합니다">
+          agy 명령 우선: OFF
+        </button>
+
+        <button type="button" class="btn btn-ble" id="btn-connect-ble">
+          M5 마이크 BLE 연결
+        </button>
+
+        <button type="button" class="btn" id="btn-sync-sd" style="display: none;" title="오프라인 중 M5 32GB SD카드에 저장된 미전송 녹음을 가져옵니다">
+          SD 미전송 동기화 (<span id="count-sd-pending">0</span>)
+        </button>
+      </div>
+
+      <div class="live-monitor">
+        <div class="waveform-row">
+          <span class="rec-timer" id="label-rec-timer">00:00</span>
+          <div class="level-track" aria-hidden="true">
+            <div class="level-bar" id="bar-audio-level"></div>
+          </div>
+        </div>
+        <div class="live-transcript-preview" id="label-live-preview">
+          대기 중 — M5 마이크 버튼을 누르거나 [웹/폰 마이크 녹음]으로 말씀하시면 즉시 전사 후 정체를 판별합니다.
+        </div>
+      </div>
+
+      <form class="quick-text-form" id="form-quick-input">
+        <input
+          type="text"
+          class="input-text"
+          id="input-quick-note"
+          placeholder="조용한 곳에선 텍스트로 메모 또는 agy 명령 입력..."
+          autocomplete="off"
+        />
+        <button type="submit" class="btn" id="btn-submit-quick">기록</button>
+      </form>
+    </div>
+  </section>
+
+  <div class="studio-nav-wrap">
+    <nav class="studio-tabs" aria-label="위키 스튜디오 메뉴">
+      <button type="button" class="tab-btn active" id="nav-tab-inbox" data-tab="inbox">
+        실시간 정체 인박스 <span class="tab-count" id="badge-count-inbox">0</span>
+      </button>
+      <button type="button" class="tab-btn" id="nav-tab-wiki" data-tab="wiki">
+        LLM 위키 스튜디오 <span class="tab-count" id="badge-count-wiki">0</span>
+      </button>
+      <button type="button" class="tab-btn" id="nav-tab-commands" data-tab="commands">
+        agy GitHub 명령 센터 <span class="tab-count" id="badge-count-commands">0</span>
+      </button>
+      <button type="button" class="tab-btn" id="nav-tab-delegations" data-tab="delegations">
+        타인 전달 지시 보드 <span class="tab-count" id="badge-count-delegations">0</span>
+      </button>
+      <button type="button" class="tab-btn" id="nav-tab-graph" data-tab="graph">
+        지식 그래프
+      </button>
+    </nav>
+  </div>
+
+  <main class="workspace">
+    <!-- 1. Live Context Inbox -->
+    <section class="view-pane active" id="view-inbox" aria-label="실시간 정체 인박스">
+      <div class="filter-bar">
+        <div class="filter-pills" id="inbox-filter-pills">
+          <button type="button" class="pill-btn active" id="filter-ALL" data-intent="ALL">전체</button>
+          <button type="button" class="pill-btn" id="filter-AGY_COMMAND" data-intent="AGY_COMMAND">agy 명령</button>
+          <button type="button" class="pill-btn" id="filter-DELEGATION" data-intent="DELEGATION">타인 전달</button>
+          <button type="button" class="pill-btn" id="filter-MEETING" data-intent="MEETING">회의록</button>
+          <button type="button" class="pill-btn" id="filter-MEMO" data-intent="MEMO">개인 메모</button>
+          <button type="button" class="pill-btn" id="filter-REFLECTION" data-intent="REFLECTION">사색</button>
+        </div>
+      </div>
+      <div class="entries-list" id="container-entries"></div>
+    </section>
+
+    <!-- 2. Karpathy 3-Layer LLM Wiki Studio -->
+    <section class="view-pane" id="view-wiki" aria-label="LLM 위키 관리 화면">
+      <div class="filter-bar">
+        <div style="display: flex; gap: 8px; flex: 1; max-width: 520px;">
+          <input type="search" class="input-text" id="input-wiki-search" placeholder="위키 전문 및 원문 검색 (인물, 프로젝트, 대화 내용)..." style="flex: 1;" />
+          <button type="button" class="btn" id="btn-wiki-search">검색</button>
+        </div>
+        <button type="button" class="btn" id="btn-new-wiki-doc">+ 새 위키 문서</button>
+      </div>
+
+      <div id="wiki-search-results" style="display: none; margin-bottom: 14px;"></div>
+
+      <div class="wiki-studio-grid">
+        <aside class="wiki-sidebar" id="container-wiki-tree" aria-label="위키 문서 트리"></aside>
+
+        <article class="wiki-document-card">
+          <div class="wiki-doc-toolbar">
+            <span class="wiki-path-label" id="label-current-wiki-path">index.md</span>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <a class="btn" id="link-open-in-drive" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">Google Drive에서 보기</a>
+              <button type="button" class="btn" id="btn-edit-wiki">편집</button>
+              <button type="button" class="btn btn-record" id="btn-save-wiki" style="display: none;">저장 및 Drive 반영</button>
+            </div>
+          </div>
+
+          <div class="markdown-rendered" id="container-wiki-rendered"></div>
+          <textarea class="wiki-editor-textarea" id="textarea-wiki-editor" style="display: none;"></textarea>
+        </article>
+
+        <aside class="wiki-backlinks" aria-label="역링크 및 연결 문서">
+          <div class="sidebar-group-title">이 문서를 참조하는 역링크 (Backlinks)</div>
+          <div id="container-wiki-backlinks"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 3. agy GitHub Voice Command Center -->
+    <section class="view-pane" id="view-commands" aria-label="agy 원격 음성 명령 센터">
+      <div class="entry-card" style="margin-bottom: 16px;">
+        <h2 style="margin: 0 0 6px; font-size: 1.02rem;">길에서 말하고 집에서 확인하는 GitHub agy 원격 작업 큐</h2>
+        <p style="margin: 0 0 12px; color: var(--ink-secondary); font-size: 0.88rem;">
+          음성에서 <code>AGY_COMMAND</code>로 판별된 명령은 비공개 Google Drive <code>Trio/_inbox/commands/</code>에 적재되며, 보유 중인 <code>agy</code> 요금제의 15분 주기 트리거가 깨어나 대상 GitHub 저장소에 브랜치·PR을 올리고 아래에 결과 리포트를 남깁니다. (<code>index.md</code>의 프로젝트 표에서 대상 저장소 별칭을 추가·관리할 수 있습니다.)
+        </p>
+        <form id="form-direct-agy" style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <input type="text" class="input-text" id="input-direct-agy" placeholder="예: 컨트롤바이보이스 README에 단축키 안내 섹션 추가해서 PR 올려줘" style="flex: 1;" />
+          <button type="submit" class="btn btn-record" id="btn-submit-direct-agy">agy 작업 큐에 즉시 등록</button>
+        </form>
+      </div>
+      <div class="command-grid" id="container-commands"></div>
+    </section>
+
+    <!-- 4. Delegation Board -->
+    <section class="view-pane" id="view-delegations" aria-label="타인 전달 명령 보드">
+      <div id="container-delegations"></div>
+    </section>
+
+    <!-- 5. Knowledge Graph -->
+    <section class="view-pane" id="view-graph" aria-label="LLM 위키 지식 그래프">
+      <div class="graph-stage">
+        <canvas id="wiki-graph-canvas"></canvas>
+        <div class="graph-legend">
+          <span>● 핵심(Core)</span>
+          <span style="color: #11697A;">● 프로젝트</span>
+          <span style="color: #DE411B;">● agy 명령</span>
+          <span style="color: #A96214;">● 인물</span>
+          <span style="color: #2C4E7E;">● 회의록</span>
+          <span style="color: #346848;">● 사색</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="ui-toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
