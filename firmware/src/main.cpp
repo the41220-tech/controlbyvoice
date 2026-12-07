@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <SD.h>
 #include <M5Unified.h>
@@ -26,6 +27,7 @@ struct SdPinProfile {
 
 static SdPinProfile gBoard = { 14, 39, 12, 11, "M5Capsule" };
 static bool gSdReady = false;
+static bool gSdWriteError = false;
 static bool gBleConnected = false;
 static bool gIsRecording = false;
 static bool gAgyPriority = false;
@@ -43,20 +45,22 @@ static CbvAdpcmState gAdpcmState;
 static int16_t gPcmBufA[CBV_PCM_FRAME_SAMPLES];
 static int16_t gPcmBufB[CBV_PCM_FRAME_SAMPLES];
 static bool gUseBufA = true;
+static bool gBufPrimed = false;
 static uint8_t gBlePacket[CBV_MAX_PACKET_SIZE];
 
 static NimBLEServer *gServer = nullptr;
 static NimBLECharacteristic *gAudioChar = nullptr;
 static NimBLECharacteristic *gCtrlChar = nullptr;
 
-// Deferred command queue from BLE write callback
+// Deferred command queue from BLE write callback (synchronized across NimBLE & loop tasks)
+static portMUX_TYPE gCmdMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool gCmdStartPending = false;
 static volatile bool gCmdStartAgy = false;
 static volatile bool gCmdStopPending = false;
 static volatile bool gCmdStatusPending = false;
 static volatile bool gCmdSdListPending = false;
-static String gCmdAckFile = "";
-static String gCmdSyncFile = "";
+static char gCmdAckFile[64] = {0};
+static char gCmdSyncFile[64] = {0};
 
 // Forward declarations
 void startRecording(bool agyPriority);
@@ -178,24 +182,42 @@ class CtrlCallbacks : public NimBLECharacteristicCallbacks {
     String msg = String(raw.c_str());
     String cmd = extractJsonField(msg, "cmd");
     if (cmd == "start") {
-      gCmdStartAgy = (extractJsonField(msg, "mode") == "agy");
+      bool agy = (extractJsonField(msg, "mode") == "agy");
+      portENTER_CRITICAL(&gCmdMux);
+      gCmdStartAgy = agy;
       gCmdStartPending = true;
+      portEXIT_CRITICAL(&gCmdMux);
     } else if (cmd == "stop") {
+      portENTER_CRITICAL(&gCmdMux);
       gCmdStopPending = true;
+      portEXIT_CRITICAL(&gCmdMux);
     } else if (cmd == "status") {
+      portENTER_CRITICAL(&gCmdMux);
       gCmdStatusPending = true;
+      portEXIT_CRITICAL(&gCmdMux);
     } else if (cmd == "sd_list") {
+      portENTER_CRITICAL(&gCmdMux);
       gCmdSdListPending = true;
+      portEXIT_CRITICAL(&gCmdMux);
     } else if (cmd == "ack") {
-      gCmdAckFile = extractJsonField(msg, "file");
+      String f = extractJsonField(msg, "file");
+      portENTER_CRITICAL(&gCmdMux);
+      strncpy(gCmdAckFile, f.c_str(), sizeof(gCmdAckFile) - 1);
+      gCmdAckFile[sizeof(gCmdAckFile) - 1] = '\0';
+      portEXIT_CRITICAL(&gCmdMux);
     } else if (cmd == "sd_sync") {
-      gCmdSyncFile = extractJsonField(msg, "file");
+      String f = extractJsonField(msg, "file");
+      portENTER_CRITICAL(&gCmdMux);
+      strncpy(gCmdSyncFile, f.c_str(), sizeof(gCmdSyncFile) - 1);
+      gCmdSyncFile[sizeof(gCmdSyncFile) - 1] = '\0';
+      portEXIT_CRITICAL(&gCmdMux);
     }
   }
 };
 
 void initBle() {
   NimBLEDevice::init(CBV_DEVICE_NAME);
+  NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setMTU(247);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
 
@@ -206,7 +228,9 @@ void initBle() {
   gAudioChar = svc->createCharacteristic(CBV_CHAR_AUDIO_UUID, NIMBLE_PROPERTY::NOTIFY);
   gCtrlChar = svc->createCharacteristic(
       CBV_CHAR_CTRL_UUID,
-      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC |
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC |
+      NIMBLE_PROPERTY::NOTIFY);
   gCtrlChar->setCallbacks(new CtrlCallbacks());
 
   svc->start();
@@ -218,18 +242,16 @@ void initBle() {
 }
 
 void initSdCard() {
+  Preferences prefs;
+  prefs.begin("cbv", true);
+  gRecCounter = prefs.getUInt("rec_seq", 0);
+  prefs.end();
+
   SPI.begin(gBoard.sck, gBoard.miso, gBoard.mosi, gBoard.cs);
   if (SD.begin(gBoard.cs, SPI, 20000000)) {
     gSdReady = true;
     if (!SD.exists("/pending")) SD.mkdir("/pending");
     if (!SD.exists("/archive")) SD.mkdir("/archive");
-    Preferences_init_counter:
-    File dir = SD.open("/pending");
-    while (dir) {
-      File f = dir.openNextFile();
-      if (!f) break;
-      gRecCounter++;
-    }
   } else {
     gSdReady = false;
   }
@@ -255,11 +277,37 @@ void sendStatusJson() {
                 ",\"mode\":\"" + (gAgyPriority ? "agy" : "normal") +
                 "\",\"bat\":" + String(M5.Power.getBatteryLevel()) +
                 ",\"sdReady\":" + (gSdReady ? "true" : "false") +
+                ",\"sdErr\":" + (gSdWriteError ? "true" : "false") +
                 ",\"sdFreeMB\":" + String((uint32_t)freeMB) +
                 ",\"sdPending\":" + String(countPendingSdFiles()) + "}";
   if (gCtrlChar) gCtrlChar->setValue((uint8_t *)json.c_str(), json.length());
   notifyCtrlJson(json);
   updateIndicators();
+}
+
+void processCompletedPcmFrame(const int16_t *pcmFrame) {
+  if (gWavFile) {
+    size_t pcmBytes = CBV_PCM_FRAME_SAMPLES * sizeof(int16_t);
+    size_t written = gWavFile.write((const uint8_t *)pcmFrame, pcmBytes);
+    gWavBytesWritten += written;
+    if (written != pcmBytes) {
+      gSdWriteError = true;
+    }
+  }
+
+  if (gBleConnected && gAudioChar) {
+    uint8_t flags = gAgyPriority ? CBV_FLAG_AGY_PRIORITY : CBV_FLAG_NORMAL;
+    size_t pktLen = cbv_build_adpcm_packet(
+        CBV_FRAME_LIVE_ADPCM,
+        gSeq++,
+        flags,
+        pcmFrame,
+        CBV_PCM_FRAME_SAMPLES,
+        gAdpcmState,
+        gBlePacket);
+    gAudioChar->setValue(gBlePacket, pktLen);
+    gAudioChar->notify();
+  }
 }
 
 void startRecording(bool agyPriority) {
@@ -280,28 +328,48 @@ void startRecording(bool agyPriority) {
   M5.Mic.config(micCfg);
   M5.Mic.begin();
 
-  gRecCounter++;
   gRecStartMs = millis();
   gSeq = 0;
   gWavBytesWritten = 0;
+  gSdWriteError = false;
+  gUseBufA = true;
+  gBufPrimed = false;
   gAdpcmState = CbvAdpcmState{};
-  gCurrentSessionId = String("m5-") + String(gRecStartMs) + "-" + String(gRecCounter);
+
+  Preferences prefs;
+  prefs.begin("cbv", false);
+  gRecCounter = prefs.getUInt("rec_seq", gRecCounter) + 1;
 
   if (gSdReady) {
-    char nameBuf[48];
-    snprintf(nameBuf, sizeof(nameBuf), "/pending/REC_%05lu_%lu.wav",
-             (unsigned long)gRecCounter, (unsigned long)(gRecStartMs / 1000));
+    char nameBuf[64];
+    const char *prefix = gAgyPriority ? "REC_AGY" : "REC";
+    do {
+      snprintf(nameBuf, sizeof(nameBuf), "/pending/%s_%05lu_%lu.wav",
+               prefix, (unsigned long)gRecCounter, (unsigned long)(gRecStartMs / 1000));
+      if (!SD.exists(nameBuf)) {
+        String arch = String(nameBuf);
+        arch.replace("/pending/", "/archive/");
+        if (!SD.exists(arch)) break;
+      }
+      gRecCounter++;
+    } while (true);
+    prefs.putUInt("rec_seq", gRecCounter);
     gCurrentWavPath = String(nameBuf);
     gWavFile = SD.open(gCurrentWavPath, FILE_WRITE);
     if (gWavFile) {
       uint8_t blankHdr[44];
       cbv_write_wav_header(blankHdr, 0, CBV_SAMPLE_RATE);
-      gWavFile.write(blankHdr, 44);
+      if (gWavFile.write(blankHdr, 44) != 44) gSdWriteError = true;
+    } else {
+      gSdWriteError = true;
     }
   } else {
+    prefs.putUInt("rec_seq", gRecCounter);
     gCurrentWavPath = "";
   }
+  prefs.end();
 
+  gCurrentSessionId = String("m5-") + String(gRecStartMs) + "-" + String(gRecCounter);
   gIsRecording = true;
   updateIndicators();
 
@@ -315,6 +383,16 @@ void startRecording(bool agyPriority) {
 void stopRecording() {
   if (!gIsRecording) return;
   gIsRecording = false;
+
+  // Drain any in-flight DMA frame before closing microphone and finalizing WAV
+  if (gBufPrimed) {
+    while (M5.Mic.isRecording()) {
+      delay(1);
+    }
+    const int16_t *lastFilled = gUseBufA ? gPcmBufB : gPcmBufA;
+    processCompletedPcmFrame(lastFilled);
+    gBufPrimed = false;
+  }
   M5.Mic.end();
 
   uint32_t durMs = millis() - gRecStartMs;
@@ -322,7 +400,7 @@ void stopRecording() {
     uint8_t finalHdr[44];
     cbv_write_wav_header(finalHdr, gWavBytesWritten, CBV_SAMPLE_RATE);
     gWavFile.seek(0);
-    gWavFile.write(finalHdr, 44);
+    if (gWavFile.write(finalHdr, 44) != 44) gSdWriteError = true;
     gWavFile.flush();
     gWavFile.close();
   }
@@ -333,6 +411,7 @@ void stopRecording() {
                "\",\"mode\":\"" + (gAgyPriority ? "agy" : "normal") +
                "\",\"ms\":" + String(durMs) +
                ",\"bytes\":" + String(gWavBytesWritten) +
+               ",\"sdErr\":" + (gSdWriteError ? "true" : "false") +
                ",\"file\":\"" + gCurrentWavPath +
                "\",\"sdPending\":" + String(countPendingSdFiles()) + "}";
   notifyCtrlJson(evt);
@@ -348,10 +427,9 @@ void archivePendingFile(const String &path) {
 }
 
 void sendSdPendingList() {
-  String filesJson = "[";
+  int count = 0;
   if (gSdReady) {
     File dir = SD.open("/pending");
-    bool first = true;
     while (dir) {
       File f = dir.openNextFile();
       if (!f) break;
@@ -359,14 +437,16 @@ void sendSdPendingList() {
       if (!f.isDirectory() && n.endsWith(".wav")) {
         if (!n.startsWith("/")) n = "/pending/" + n;
         else if (!n.startsWith("/pending/")) n = "/pending" + n;
-        if (!first) filesJson += ",";
-        filesJson += String("{\"file\":\"") + n + "\",\"bytes\":" + String((uint32_t)f.size()) + "}";
-        first = false;
+        const char *modeStr = (n.indexOf("/REC_AGY_") >= 0) ? "agy" : "normal";
+        notifyCtrlJson(String("{\"evt\":\"sd_item\",\"file\":\"") + n +
+                       "\",\"mode\":\"" + modeStr +
+                       "\",\"bytes\":" + String((uint32_t)f.size()) + "}");
+        count++;
+        delay(6);
       }
     }
   }
-  filesJson += "]";
-  notifyCtrlJson(String("{\"evt\":\"sd_list\",\"files\":") + filesJson + "}");
+  notifyCtrlJson(String("{\"evt\":\"sd_list_done\",\"count\":") + String(count) + "}");
 }
 
 void syncSdFileOverBle(const String &path) {
@@ -374,7 +454,9 @@ void syncSdFileOverBle(const String &path) {
   File f = SD.open(path, FILE_READ);
   if (!f || f.size() <= 44) return;
 
+  bool isAgyFile = path.indexOf("/REC_AGY_") >= 0;
   notifyCtrlJson(String("{\"evt\":\"sd_sync_start\",\"file\":\"") + path +
+                 "\",\"mode\":\"" + (isAgyFile ? "agy" : "normal") +
                  "\",\"bytes\":" + String((uint32_t)(f.size() - 44)) + "}");
 
   f.seek(44); // Skip WAV header
@@ -389,7 +471,8 @@ void syncSdFileOverBle(const String &path) {
     size_t samplesRead = (bytesRead / 2);
     if (samplesRead % 2 != 0) samplesRead++;
 
-    uint8_t flags = (!f.available()) ? CBV_FLAG_SD_EOF : CBV_FLAG_NORMAL;
+    uint8_t flags = (isAgyFile ? CBV_FLAG_AGY_PRIORITY : CBV_FLAG_NORMAL) |
+                    ((!f.available()) ? CBV_FLAG_SD_EOF : 0);
     size_t pktLen = cbv_build_adpcm_packet(
         CBV_FRAME_SD_ADPCM, syncSeq++, flags, pcmBlock, samplesRead, syncState, gBlePacket);
     gAudioChar->setValue(gBlePacket, pktLen);
@@ -478,58 +561,46 @@ void loop() {
   M5.update();
   handlePhysicalButton();
 
-  // Process deferred BLE commands safely on main loop
-  if (gCmdStartPending) {
-    gCmdStartPending = false;
-    startRecording(gCmdStartAgy);
-  }
-  if (gCmdStopPending) {
-    gCmdStopPending = false;
-    stopRecording();
-  }
-  if (gCmdStatusPending) {
-    gCmdStatusPending = false;
-    sendStatusJson();
-  }
-  if (gCmdSdListPending) {
-    gCmdSdListPending = false;
-    sendSdPendingList();
-  }
-  if (gCmdAckFile.length() > 0) {
-    String f = gCmdAckFile;
-    gCmdAckFile = "";
-    archivePendingFile(f);
-  }
-  if (gCmdSyncFile.length() > 0) {
-    String f = gCmdSyncFile;
-    gCmdSyncFile = "";
-    syncSdFileOverBle(f);
-  }
+  // Snapshot deferred BLE commands under spinlock
+  bool doStart = false, startAgy = false, doStop = false, doStatus = false, doSdList = false;
+  char ackPath[64] = {0};
+  char syncPath[64] = {0};
 
-  // Active recording pipeline: capture 20ms PCM -> write 32GB SD WAV + notify BLE IMA-ADPCM
+  portENTER_CRITICAL(&gCmdMux);
+  if (gCmdStartPending) { doStart = true; startAgy = gCmdStartAgy; gCmdStartPending = false; }
+  if (gCmdStopPending)  { doStop = true; gCmdStopPending = false; }
+  if (gCmdStatusPending){ doStatus = true; gCmdStatusPending = false; }
+  if (gCmdSdListPending){ doSdList = true; gCmdSdListPending = false; }
+  if (gCmdAckFile[0] != '\0') {
+    strncpy(ackPath, gCmdAckFile, sizeof(ackPath) - 1);
+    gCmdAckFile[0] = '\0';
+  }
+  if (gCmdSyncFile[0] != '\0') {
+    strncpy(syncPath, gCmdSyncFile, sizeof(syncPath) - 1);
+    gCmdSyncFile[0] = '\0';
+  }
+  portEXIT_CRITICAL(&gCmdMux);
+
+  if (doStart) startRecording(startAgy);
+  if (doStop)  stopRecording();
+  if (doStatus) sendStatusJson();
+  if (doSdList) sendSdPendingList();
+  if (ackPath[0] != '\0') archivePendingFile(String(ackPath));
+  if (syncPath[0] != '\0') syncSdFileOverBle(String(syncPath));
+
+  // Active recording pipeline: prime next 20ms DMA buffer while processing the completed buffer
   if (gIsRecording) {
-    int16_t *captureTarget = gUseBufA ? gPcmBufA : gPcmBufB;
-    if (M5.Mic.record(captureTarget, CBV_PCM_FRAME_SAMPLES, CBV_SAMPLE_RATE)) {
+    int16_t *nextTarget = gUseBufA ? gPcmBufA : gPcmBufB;
+    const int16_t *completedBuf = gUseBufA ? gPcmBufB : gPcmBufA;
+    if (M5.Mic.record(nextTarget, CBV_PCM_FRAME_SAMPLES, CBV_SAMPLE_RATE)) {
       gUseBufA = !gUseBufA;
-
-      if (gWavFile) {
-        size_t pcmBytes = CBV_PCM_FRAME_SAMPLES * sizeof(int16_t);
-        gWavFile.write((const uint8_t *)captureTarget, pcmBytes);
-        gWavBytesWritten += pcmBytes;
-      }
-
-      if (gBleConnected && gAudioChar) {
-        uint8_t flags = gAgyPriority ? CBV_FLAG_AGY_PRIORITY : CBV_FLAG_NORMAL;
-        size_t pktLen = cbv_build_adpcm_packet(
-            CBV_FRAME_LIVE_ADPCM,
-            gSeq++,
-            flags,
-            captureTarget,
-            CBV_PCM_FRAME_SAMPLES,
-            gAdpcmState,
-            gBlePacket);
-        gAudioChar->setValue(gBlePacket, pktLen);
-        gAudioChar->notify();
+      if (!gBufPrimed) {
+        gBufPrimed = true;
+      } else {
+        while (M5.Mic.isRecording() > 1) {
+          delay(1);
+        }
+        processCompletedPcmFrame(completedBuf);
       }
     }
   } else {

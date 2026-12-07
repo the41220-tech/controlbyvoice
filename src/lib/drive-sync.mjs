@@ -17,7 +17,9 @@ const DRIVE_MAP_FILE = path.join(STATE_DIR, 'drive-map.json');
 export class DriveSync {
   constructor(rootFolderId = CONFIG.googleDriveFolderId) {
     this.rootFolderId = rootFolderId;
-    this.map = { folders: { '': rootFolderId }, files: {} };
+    this.map = { rootFolderId, folders: { '': rootFolderId }, files: {}, pendingPushes: [] };
+    this.pendingPushes = new Set();
+    this.pullListeners = new Set();
     this.mode = 'none';
     this.cachedAccessToken = null;
     this.tokenExpiresAt = 0;
@@ -27,22 +29,74 @@ export class DriveSync {
     this._loadMap();
   }
 
+  onPull(fn) {
+    this.pullListeners.add(fn);
+    return () => this.pullListeners.delete(fn);
+  }
+
   _loadMap() {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     if (fs.existsSync(DRIVE_MAP_FILE)) {
       try {
         const loaded = JSON.parse(fs.readFileSync(DRIVE_MAP_FILE, 'utf8'));
-        if (loaded?.folders) this.map.folders = { ...loaded.folders, '': this.rootFolderId };
-        if (loaded?.files) this.map.files = loaded.files;
+        if (loaded?.rootFolderId === this.rootFolderId) {
+          if (loaded?.folders && typeof loaded.folders === 'object') {
+            this.map.folders = { ...loaded.folders, '': this.rootFolderId };
+          }
+          if (loaded?.files && typeof loaded.files === 'object') {
+            this.map.files = loaded.files;
+          }
+          if (Array.isArray(loaded?.pendingPushes)) {
+            for (const p of loaded.pendingPushes) {
+              const norm = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+              if (norm) this.pendingPushes.add(norm);
+            }
+          }
+        }
       } catch {
         // Re-initialize clean map
       }
     }
+    this.map.pendingPushes = [...this.pendingPushes];
   }
 
   _saveMap() {
     fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(DRIVE_MAP_FILE, JSON.stringify(this.map, null, 2));
+    this.map.rootFolderId = this.rootFolderId;
+    this.map.pendingPushes = [...this.pendingPushes];
+    const tmpFile = `${DRIVE_MAP_FILE}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpFile, JSON.stringify(this.map, null, 2), 'utf8');
+      fs.renameSync(tmpFile, DRIVE_MAP_FILE);
+    } finally {
+      if (fs.existsSync(tmpFile)) {
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
+    }
+  }
+
+  markPendingPush(relPaths) {
+    const list = Array.isArray(relPaths) ? relPaths : [relPaths];
+    let changed = false;
+    for (const p of list) {
+      const norm = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (norm && !this.pendingPushes.has(norm)) {
+        this.pendingPushes.add(norm);
+        changed = true;
+      }
+    }
+    if (changed) this._saveMap();
+  }
+
+  clearPendingPush(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (this.pendingPushes.delete(norm)) {
+      this._saveMap();
+    }
   }
 
   async _execGdrive(args, timeout = 25_000) {
@@ -87,6 +141,7 @@ export class DriveSync {
       rootFolderUrl: `https://drive.google.com/drive/folders/${this.rootFolderId}`,
       trackedFolders: Object.keys(this.map.folders).length,
       trackedFiles: Object.keys(this.map.files).length,
+      pendingPushes: this.pendingPushes.size,
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
     };
@@ -155,7 +210,7 @@ export class DriveSync {
     if (mode === 'local-only') return [];
 
     if (mode === 'gdrive-cli') {
-      const { stdout } = await this._execGdrive(['readonly', 'ls', parentId, '--max', '200', '--json'], 20_000);
+      const { stdout } = await this._execGdrive(['readonly', 'ls', parentId, '--json'], 30_000);
       const parsed = JSON.parse(stdout || '[]');
       const items = Array.isArray(parsed) ? parsed : (parsed.files || parsed.items || []);
       return items.map((it) => ({
@@ -169,13 +224,20 @@ export class DriveSync {
 
     const token = await this._getRestToken();
     const q = encodeURIComponent(`'${parentId}' in parents and trashed = false`);
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=200&fields=files(id,name,mimeType)`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!res.ok) throw new Error(`Drive list failed: ${res.status}`);
-    const data = await res.json();
-    return data.files || [];
+    const allFiles = [];
+    let pageToken = '';
+    do {
+      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=1000&fields=nextPageToken,files(id,name,mimeType)${pageParam}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) throw new Error(`Drive list failed: ${res.status}`);
+      const data = await res.json();
+      if (Array.isArray(data.files)) allFiles.push(...data.files);
+      pageToken = data.nextPageToken || '';
+    } while (pageToken);
+    return allFiles;
   }
 
   async _extractGdriveId(stdout, parentId, expectedName) {
@@ -248,6 +310,29 @@ export class DriveSync {
     return parentId;
   }
 
+  async findRemoteFileId(relPath) {
+    const mode = await this.detectMode();
+    if (mode === 'local-only') return null;
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (this.map.files[normalized]) return this.map.files[normalized];
+
+    const dirPart = path.posix.dirname(normalized) === '.' ? '' : path.posix.dirname(normalized);
+    const baseName = path.posix.basename(normalized);
+    const parentId = dirPart === '' ? this.rootFolderId : await this.resolveExistingFolder(dirPart);
+    if (!parentId) return null;
+
+    const siblings = await this._listChildren(parentId);
+    const found = siblings.find(
+      (f) => f.name === baseName && f.mimeType !== 'application/vnd.google-apps.folder'
+    );
+    if (found) {
+      this.map.files[normalized] = found.id;
+      this._saveMap();
+      return found.id;
+    }
+    return null;
+  }
+
   async ensureFolder(relDir) {
     const clean = relDir.replace(/^\/+|\/+$/g, '');
     if (!clean) return this.rootFolderId;
@@ -311,8 +396,12 @@ export class DriveSync {
             ['mutate', 'update', fileId, localAbsPath, '--mime-type', mimeType],
             30_000
           );
-        } catch {
-          fileId = null;
+        } catch (err) {
+          if (/not\s*found|404/i.test(`${err.message || ''}\n${err.stderr || ''}`)) {
+            fileId = null;
+          } else {
+            throw err;
+          }
         }
       }
       if (!fileId) {
@@ -334,7 +423,11 @@ export class DriveSync {
             body: content,
           }
         );
-        if (!res.ok) fileId = null;
+        if (res.status === 404) {
+          fileId = null;
+        } else if (!res.ok) {
+          throw new Error(`Drive update failed: ${res.status}`);
+        }
       }
       if (!fileId) {
         const boundary = `cbv_${crypto.randomUUID()}`;
@@ -364,25 +457,94 @@ export class DriveSync {
 
     if (fileId) {
       this.map.files[normalized] = fileId;
+      this.pendingPushes.delete(normalized);
       this.lastSyncAt = new Date().toISOString();
-      this.lastError = null;
+      if (this.pendingPushes.size === 0) this.lastError = null;
       this._saveMap();
     }
     return fileId;
   }
 
-  enqueuePush(relPaths) {
+  async trashFile(relPath) {
+    const mode = await this.detectMode();
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    this.pendingPushes.delete(normalized);
+    const fileId = this.map.files[normalized];
+    if (!fileId || mode === 'local-only') {
+      delete this.map.files[normalized];
+      this._saveMap();
+      return;
+    }
+
+    if (mode === 'gdrive-cli') {
+      await this._execGdrive(['mutate', 'trash', fileId], 20_000);
+    } else {
+      const token = await this._getRestToken();
+      const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ trashed: true }),
+      });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Drive trash failed: ${res.status}`);
+      }
+    }
+
+    delete this.map.files[normalized];
+    this._saveMap();
+  }
+
+  enqueueTrash(relPaths) {
     const list = Array.isArray(relPaths) ? relPaths : [relPaths];
+    for (const p of list) {
+      const norm = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      this.pendingPushes.delete(norm);
+    }
+    this._saveMap();
     this.syncQueue = this.syncQueue
       .then(async () => {
         for (const p of list) {
           try {
-            await this.pushFile(p);
+            await this.trashFile(p);
           } catch (err) {
             this.lastError = err.message;
           }
         }
       })
+      .catch((err) => {
+        this.lastError = err.message;
+      });
+    return this.syncQueue;
+  }
+
+  async _flushPendingPushesNow() {
+    const mode = await this.detectMode();
+    if (mode === 'local-only' || this.pendingPushes.size === 0) return;
+
+    let latestErr = null;
+    for (const p of [...this.pendingPushes]) {
+      const localAbs = path.join(WIKI_MIRROR_DIR, p);
+      if (!fs.existsSync(localAbs)) {
+        this.pendingPushes.delete(p);
+        this._saveMap();
+        continue;
+      }
+      try {
+        await this.pushFile(p, localAbs);
+      } catch (err) {
+        latestErr = err.message;
+      }
+    }
+    if (latestErr) this.lastError = latestErr;
+  }
+
+  enqueuePush(relPaths) {
+    this.markPendingPush(relPaths);
+    this.syncQueue = this.syncQueue
+      .then(() => this._flushPendingPushesNow())
       .catch((err) => {
         this.lastError = err.message;
       });
@@ -405,39 +567,117 @@ export class DriveSync {
     fs.writeFileSync(destAbsPath, buf);
   }
 
+  async _downloadFileSafely(fileId, relFile, destAbsPath) {
+    if (this.pendingPushes.has(relFile)) return false;
+    const beforeMtime = fs.existsSync(destAbsPath) ? fs.statSync(destAbsPath).mtimeMs : null;
+    fs.mkdirSync(path.dirname(destAbsPath), { recursive: true });
+    const tmpDest = `${destAbsPath}.pull-${crypto.randomUUID()}.tmp`;
+    try {
+      await this._downloadFile(fileId, tmpDest);
+      const afterMtime = fs.existsSync(destAbsPath) ? fs.statSync(destAbsPath).mtimeMs : null;
+      if (this.pendingPushes.has(relFile) || afterMtime !== beforeMtime) {
+        return false;
+      }
+      fs.renameSync(tmpDest, destAbsPath);
+      return true;
+    } finally {
+      if (fs.existsSync(tmpDest)) {
+        try {
+          fs.unlinkSync(tmpDest);
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
+    }
+  }
+
   /**
    * Pulls updates created externally in Google Drive Trio/ (e.g. completed agy command reports!)
    * into the local mirror so the Web Studio reflects agy's work immediately.
+   * Serialized on `syncQueue` so pushes and pulls never overlap.
    */
-  async pullFromDrive(subDirs = ['', '_inbox/commands', 'wiki/commands', 'wiki/projects', 'wiki/people']) {
+  pullFromDrive(targets = ['', '_inbox/commands', 'wiki/commands', 'wiki/projects', 'wiki/people']) {
+    const job = this.syncQueue.then(() => this._pullFromDriveNow(targets));
+    this.syncQueue = job.catch((err) => {
+      this.lastError = err.message;
+    });
+    return job;
+  }
+
+  async _pullFromDriveNow(targets) {
     const mode = await this.detectMode();
     if (mode === 'local-only') return { pulled: 0 };
 
+    // Retry any pending local uploads before pulling external changes
+    await this._flushPendingPushesNow();
+
+    // Group folder targets vs explicit file targets (such as 'index.md', 'log.md')
+    const folderScopes = new Map(); // relDir -> null (all files) | Set<baseName>
+    for (const rawTarget of targets) {
+      const clean = String(rawTarget || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (clean && (clean.endsWith('.md') || clean.endsWith('.json'))) {
+        const dirPart = path.posix.dirname(clean) === '.' ? '' : path.posix.dirname(clean);
+        const baseName = path.posix.basename(clean);
+        if (!folderScopes.has(dirPart)) {
+          folderScopes.set(dirPart, new Set([baseName]));
+        } else {
+          const existingScope = folderScopes.get(dirPart);
+          if (existingScope instanceof Set) existingScope.add(baseName);
+        }
+      } else {
+        folderScopes.set(clean, null);
+      }
+    }
+
+    const mirrorRoot = path.resolve(WIKI_MIRROR_DIR);
     let pulled = 0;
-    for (const relDir of subDirs) {
+
+    for (const [relDir, fileFilter] of folderScopes.entries()) {
       try {
         const folderId = relDir === '' ? this.rootFolderId : await this.resolveExistingFolder(relDir);
         if (!folderId) continue;
         const items = await this._listChildren(folderId);
         for (const item of items) {
+          if (!item?.name) continue;
+          if (item.name.includes('/') || item.name.includes('\\') || item.name === '.' || item.name === '..') {
+            continue;
+          }
           if (item.mimeType === 'application/vnd.google-apps.folder') {
             const childPath = relDir ? `${relDir}/${item.name}` : item.name;
             this.map.folders[childPath] = item.id;
             continue;
           }
           if (!item.name.endsWith('.md') && !item.name.endsWith('.json')) continue;
+          if (fileFilter instanceof Set && !fileFilter.has(item.name)) continue;
+
           const relFile = relDir ? `${relDir}/${item.name}` : item.name;
-          this.map.files[relFile] = item.id;
-          const dest = path.join(WIKI_MIRROR_DIR, relFile);
-          await this._downloadFile(item.id, dest);
-          pulled++;
+          const dest = path.resolve(mirrorRoot, relFile);
+          if (!dest.startsWith(mirrorRoot + path.sep)) continue;
+
+          try {
+            const updated = await this._downloadFileSafely(item.id, relFile, dest);
+            this.map.files[relFile] = item.id;
+            if (updated) pulled++;
+          } catch (err) {
+            this.lastError = err.message;
+          }
         }
       } catch (err) {
         this.lastError = err.message;
       }
     }
+
     this.lastSyncAt = new Date().toISOString();
     this._saveMap();
+    if (pulled > 0) {
+      for (const fn of this.pullListeners) {
+        try {
+          fn(pulled);
+        } catch {
+          // Ignore listener failure
+        }
+      }
+    }
     return { pulled };
   }
 

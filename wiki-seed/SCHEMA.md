@@ -40,7 +40,7 @@
 
 ## 3. 마크다운 & `[[WikiLink]]` 작성 규칙
 
-- 모든 위키 문서는 상단에 YAML Frontmatter(`id`, `title`, `intent`, `created_at`, `source_raw`, `people`, `projects`, `tags`, `status`)를 포함한다.
+- 음성 녹음으로부터 편찬된 위키 문서(`wiki/meetings/`, `wiki/memos/`, `wiki/commands/`, `wiki/reflections/`, `wiki/delegations/`)는 상단에 전체 YAML Frontmatter(`id`, `entry_id`, `title`, `intent`, `created_at`, `source_raw`, `people`, `projects`, `tags`, `status`)를 포함한다. 인물·프로젝트 누적 문서(`wiki/people/`, `wiki/projects/`)는 경량 Frontmatter(`title`, `intent`)를 사용하며, 루트 마스터 문서(`index.md`, `log.md`, `SCHEMA.md`)는 Frontmatter 없는 순수 마크다운으로 유지한다.
 - 문서 간 연결은 표준 옵시디언/OKF 호환 `[[문서이름]]` 표기를 사용한다.
 - 인물(`[[홍길동]]`)이나 프로젝트(`[[ControlByVoice]]`)가 언급되면 해당 엔티티 문서 하단 `## 타임라인` 섹션에 날짜와 요약 1줄 및 원본 위키 링크를 누적 추가한다.
 
@@ -50,5 +50,5 @@
 
 1. `AGY_COMMAND` 발생 시 `_inbox/commands/CMD-<id>.json` 티켓이 생성된다 (`status: "queued"`).
 2. 연결된 `agy` 예약 트리거(15분 주기)가 깨어나 `queued` 상태 티켓을 `in_progress`로 선점(claim)한다.
-3. `agy`는 `target_repo`로 지정된 GitHub 저장소에서 새 브랜치(`voice/<id>`)를 만들고 요청된 코드/문서 작업을 수행·검증한 뒤 커밋 및 PR을 생성한다.
+3. `agy`는 티켓의 `targetRepo` 필드로 지정된 GitHub 저장소에서 새 브랜치(`voice/<id>`)를 만들고 요청된 코드/문서 작업을 수행·검증한 뒤 커밋 및 PR을 생성한다.
 4. 완료 즉시 `wiki/commands/CMD-<id>.md`에 **실행 요약, 변경 파일, 검증 결과, GitHub PR 링크**를 기록하고 `log.md`에 반영하여, 사용자가 귀가 후 웹 관리 화면이나 구글 드라이브에서 즉시 결과를 확인할 수 있게 한다.

@@ -39,29 +39,37 @@ function decodeAdpcmNibble(nibble, state) {
   return state.predictor;
 }
 
-export function pcmChunksToWavBlob(chunks, sampleRate = 16000) {
-  let totalSamples = 0;
-  for (const c of chunks) totalSamples += c.length;
-  const dataBytes = totalSamples * 2;
-  const buf = new ArrayBuffer(44 + dataBytes);
+function buildWavHeaderBuffer(dataBytes, sampleRate = 16000, numChannels = 1, bitsPerSample = 16) {
+  const buf = new ArrayBuffer(44);
   const view = new DataView(buf);
-
   const writeStr = (off, str) => {
     for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
   };
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
   writeStr(0, 'RIFF');
   view.setUint32(4, 36 + dataBytes, true);
   writeStr(8, 'WAVE');
   writeStr(12, 'fmt ');
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
+  view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
   writeStr(36, 'data');
   view.setUint32(40, dataBytes, true);
+  return buf;
+}
+
+export function pcmChunksToWavBlob(chunks, sampleRate = 16000) {
+  let totalSamples = 0;
+  for (const c of chunks) totalSamples += c.length;
+  const dataBytes = totalSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  new Uint8Array(buf).set(new Uint8Array(buildWavHeaderBuffer(dataBytes, sampleRate)), 0);
+  const view = new DataView(buf);
 
   let offset = 44;
   for (const c of chunks) {
@@ -71,6 +79,51 @@ export function pcmChunksToWavBlob(chunks, sampleRate = 16000) {
     }
   }
   return new Blob([buf], { type: 'audio/wav' });
+}
+
+/**
+ * Zero-copy WAV slicer for arbitrarily long offline recordings (>15 MB / >20 min)
+ * so every HTTP request stays well within both the 35 MB server limit and 25 MB STT limit.
+ */
+export async function sliceLargeWavBlob(wavBlob, maxSlicePcmBytes = 9_600_000) {
+  if (!wavBlob || wavBlob.size <= 44) {
+    return [{ blob: wavBlob, durationSec: 0 }];
+  }
+  const hdrBuf = await wavBlob.slice(0, 44).arrayBuffer();
+  const hdrBytes = new Uint8Array(hdrBuf);
+  const magicRiff = String.fromCharCode(hdrBytes[0], hdrBytes[1], hdrBytes[2], hdrBytes[3]);
+  const magicWave = String.fromCharCode(hdrBytes[8], hdrBytes[9], hdrBytes[10], hdrBytes[11]);
+  if (magicRiff !== 'RIFF' || magicWave !== 'WAVE') {
+    return [{ blob: wavBlob, durationSec: 0 }];
+  }
+
+  const dv = new DataView(hdrBuf);
+  const numChannels = dv.getUint16(22, true) || 1;
+  const sampleRate = dv.getUint32(24, true) || 16000;
+  const byteRate = dv.getUint32(28, true) || sampleRate * numChannels * 2;
+  const blockAlign = Math.max(2, dv.getUint16(32, true) || numChannels * 2);
+  const bitsPerSample = dv.getUint16(34, true) || 16;
+
+  const alignedChunkBytes = Math.max(blockAlign, Math.floor(maxSlicePcmBytes / blockAlign) * blockAlign);
+  const totalPcmBytes = wavBlob.size - 44;
+  if (totalPcmBytes <= alignedChunkBytes) {
+    return [{ blob: wavBlob, durationSec: totalPcmBytes / byteRate }];
+  }
+
+  const slices = [];
+  for (let start = 0; start < totalPcmBytes; start += alignedChunkBytes) {
+    const end = Math.min(totalPcmBytes, start + alignedChunkBytes);
+    const sliceLen = end - start;
+    const sliceHeader = buildWavHeaderBuffer(sliceLen, sampleRate, numChannels, bitsPerSample);
+    const sliceBlob = new Blob([sliceHeader, wavBlob.slice(44 + start, 44 + end)], {
+      type: 'audio/wav',
+    });
+    slices.push({
+      blob: sliceBlob,
+      durationSec: sliceLen / byteRate,
+    });
+  }
+  return slices;
 }
 
 export class M5BleClient {
@@ -88,9 +141,7 @@ export class M5BleClient {
     this.currentMode = 'normal';
     this.currentSdFile = '';
 
-    this.sdSyncChunks = [];
-    this.sdSyncTargetFile = '';
-    this.sdSyncResolve = null;
+    this._activeSdTransfer = null;
     this.pendingSdFiles = [];
   }
 
@@ -111,6 +162,15 @@ export class M5BleClient {
       optionalServices: [CBV_SERVICE_UUID],
     });
     this.device.addEventListener('gattserverdisconnected', () => {
+      if (this._activeSdTransfer) {
+        this._failSdTransfer(this._activeSdTransfer, new Error('SD 동기화 중 M5 BLE 연결이 끊어졌습니다.'));
+      }
+      if (this._sdListDoneReject) {
+        const rej = this._sdListDoneReject;
+        this._sdListDoneResolve = null;
+        this._sdListDoneReject = null;
+        rej(new Error('SD 목록 조회 중 M5 BLE 연결이 끊어졌습니다.'));
+      }
       this.cb.onConnectionChange?.(false, null);
     });
 
@@ -136,40 +196,122 @@ export class M5BleClient {
   }
 
   async sendCommand(obj) {
-    if (!this.ctrlChar || !this.isConnected()) return;
+    if (!this.ctrlChar || !this.isConnected()) {
+      throw new Error('M5 BLE 장치가 연결되어 있지 않습니다.');
+    }
     const bytes = new TextEncoder().encode(JSON.stringify(obj));
     await this.ctrlChar.writeValue(bytes);
   }
 
   async acknowledgeSyncedFile(sdFile) {
-    if (!sdFile) return;
+    if (!sdFile || !this.isConnected()) return;
     await this.sendCommand({ cmd: 'ack', file: sdFile });
   }
 
+  _touchSdTransferTimer(transfer) {
+    if (!transfer || transfer.settled) return;
+    if (transfer.timer) clearTimeout(transfer.timer);
+    transfer.timer = setTimeout(() => {
+      if (this._activeSdTransfer === transfer && !transfer.settled) {
+        this._failSdTransfer(
+          transfer,
+          new Error(`SD 파일 전송 응답 시간 초과 (${transfer.file}: ${transfer.receivedSamples}/${transfer.expectedSamples} samples)`)
+        );
+      }
+    }, 15_000);
+  }
+
+  _failSdTransfer(transfer, err) {
+    if (!transfer || transfer.settled) return;
+    transfer.settled = true;
+    if (transfer.timer) clearTimeout(transfer.timer);
+    if (this._activeSdTransfer === transfer) {
+      this._activeSdTransfer = null;
+    }
+    transfer.reject(err);
+  }
+
+  _completeSdTransfer(transfer) {
+    if (!transfer || transfer.settled) return;
+    if (!transfer.gotEof || transfer.receivedSamples <= 0 || (transfer.expectedSamples > 0 && transfer.receivedSamples < transfer.expectedSamples)) {
+      this._failSdTransfer(
+        transfer,
+        new Error(`불완전한 SD 파일 전송이 감지되어 아카이브를 중단했습니다 (${transfer.file}: ${transfer.receivedSamples}/${transfer.expectedSamples} samples)`)
+      );
+      return;
+    }
+    transfer.settled = true;
+    if (transfer.timer) clearTimeout(transfer.timer);
+    if (this._activeSdTransfer === transfer) {
+      this._activeSdTransfer = null;
+    }
+    transfer.resolve({
+      wavBlob: pcmChunksToWavBlob(transfer.chunks, 16000),
+      sampleCount: transfer.receivedSamples,
+      mode: transfer.mode,
+    });
+  }
+
   async syncAllPendingSdFiles() {
-    await this.sendCommand({ cmd: 'sd_list' });
-    await new Promise((r) => setTimeout(r, 450));
+    this._sdListStaging = [];
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._sdListDoneResolve = null;
+        this._sdListDoneReject = null;
+        resolve();
+      }, 4000);
+      this._sdListDoneResolve = () => {
+        clearTimeout(timer);
+        this._sdListDoneResolve = null;
+        this._sdListDoneReject = null;
+        resolve();
+      };
+      this._sdListDoneReject = (err) => {
+        clearTimeout(timer);
+        this._sdListDoneResolve = null;
+        this._sdListDoneReject = null;
+        reject(err);
+      };
+      this.sendCommand({ cmd: 'sd_list' }).catch((err) => {
+        clearTimeout(timer);
+        this._sdListDoneResolve = null;
+        this._sdListDoneReject = null;
+        reject(err);
+      });
+    });
+
     const files = [...this.pendingSdFiles];
     const results = [];
 
     for (const item of files) {
-      this.sdSyncChunks = [];
-      this.sdSyncTargetFile = item.file;
-      const wavBlob = await new Promise(async (resolve) => {
-        this.sdSyncResolve = resolve;
-        await this.sendCommand({ cmd: 'sd_sync', file: item.file });
-        setTimeout(() => {
-          if (this.sdSyncResolve) {
-            this.sdSyncResolve(pcmChunksToWavBlob(this.sdSyncChunks));
-            this.sdSyncResolve = null;
-          }
-        }, 45_000);
+      const rawPcmBytes = item.bytes > 44 ? item.bytes - 44 : 0;
+      const initialExpectedSamples = rawPcmBytes > 0 ? Math.ceil(rawPcmBytes / 4) * 2 : 0;
+      const transferResult = await new Promise((resolve, reject) => {
+        const transfer = {
+          file: item.file,
+          mode: item.mode === 'agy' || String(item.file || '').includes('REC_AGY_') ? 'agy' : 'normal',
+          chunks: [],
+          expectedSamples: initialExpectedSamples,
+          receivedSamples: 0,
+          gotEof: false,
+          timer: null,
+          settled: false,
+          resolve,
+          reject,
+        };
+        this._activeSdTransfer = transfer;
+        this._touchSdTransferTimer(transfer);
+
+        this.sendCommand({ cmd: 'sd_sync', file: item.file }).catch((err) => {
+          this._failSdTransfer(transfer, err);
+        });
       });
-      const sampleCount = this.sdSyncChunks.reduce((acc, c) => acc + c.length, 0);
+
       results.push({
         file: item.file,
-        wavBlob,
-        durationSec: sampleCount / 16000,
+        mode: transferResult.mode,
+        wavBlob: transferResult.wavBlob,
+        durationSec: transferResult.sampleCount / 16000,
       });
     }
     return results;
@@ -200,11 +342,15 @@ export class M5BleClient {
 
     if (frameType === 0x02) {
       // SD Card sync frame
-      this.sdSyncChunks.push(pcm);
-      if ((flags & 0x80) && this.sdSyncResolve) {
-        const resolve = this.sdSyncResolve;
-        this.sdSyncResolve = null;
-        resolve(pcmChunksToWavBlob(this.sdSyncChunks));
+      const transfer = this._activeSdTransfer;
+      if (!transfer || transfer.settled) return;
+      if (flags & 0x01) transfer.mode = 'agy';
+      transfer.chunks.push(pcm);
+      transfer.receivedSamples += pcm.length;
+      this._touchSdTransferTimer(transfer);
+      if (flags & 0x80) {
+        transfer.gotEof = true;
+        this._completeSdTransfer(transfer);
       }
       return;
     }
@@ -249,29 +395,55 @@ export class M5BleClient {
       this.currentSdFile = msg.file || '';
       this.cb.onRemoteStart?.({ mode: this.currentMode, file: this.currentSdFile });
     } else if (msg.evt === 'stop') {
-      // Send only the remaining tail chunk (or full audio if <20s) alongside prefilled live chunks
-      const tailChunks = this.rollingChunks.length ? this.rollingChunks : this.liveChunks;
+      // Keep an empty tail empty when stop occurs right after a 20s rolling chunk boundary
+      const hadRollingChunks = this.totalLiveSamples >= 16000 * 20;
+      const tailChunks = hadRollingChunks ? this.rollingChunks : this.liveChunks;
       const wavBlob = pcmChunksToWavBlob(tailChunks, 16000);
-      const durationSec = (msg.ms ? msg.ms / 1000 : this.totalLiveSamples / 16000);
+      const durationSec = msg.ms ? msg.ms / 1000 : this.totalLiveSamples / 16000;
+      const tailDurationSec = (hadRollingChunks ? this.rollingSamples : this.totalLiveSamples) / 16000;
       this.cb.onRemoteStop?.({
         wavBlob,
         fullWavBlob: pcmChunksToWavBlob(this.liveChunks, 16000),
-        hadRollingChunks: this.totalLiveSamples >= 16000 * 20,
+        hadRollingChunks,
         mode: msg.mode === 'agy' ? 'agy' : this.currentMode,
         durationSec,
+        tailDurationSec,
         sdFile: msg.file || this.currentSdFile,
       });
       this.liveChunks = [];
       this.rollingChunks = [];
       this.rollingSamples = 0;
       this.totalLiveSamples = 0;
+    } else if (msg.evt === 'sd_item') {
+      if (!Array.isArray(this._sdListStaging)) this._sdListStaging = [];
+      this._sdListStaging.push({
+        file: msg.file,
+        mode: msg.mode === 'agy' || String(msg.file || '').includes('REC_AGY_') ? 'agy' : 'normal',
+        bytes: msg.bytes || 0,
+      });
+    } else if (msg.evt === 'sd_list_done') {
+      this.pendingSdFiles = Array.isArray(this._sdListStaging) ? [...this._sdListStaging] : [];
+      this._sdListStaging = [];
+      this.cb.onSdList?.(this.pendingSdFiles);
+      this._sdListDoneResolve?.();
     } else if (msg.evt === 'sd_list') {
       this.pendingSdFiles = Array.isArray(msg.files) ? msg.files : [];
       this.cb.onSdList?.(this.pendingSdFiles);
-    } else if (msg.evt === 'sd_sync_done' && this.sdSyncResolve) {
-      const resolve = this.sdSyncResolve;
-      this.sdSyncResolve = null;
-      resolve(pcmChunksToWavBlob(this.sdSyncChunks, 16000));
+      this._sdListDoneResolve?.();
+    } else if (msg.evt === 'sd_sync_start') {
+      const transfer = this._activeSdTransfer;
+      if (transfer && !transfer.settled) {
+        if (msg.mode === 'agy') transfer.mode = 'agy';
+        if (typeof msg.bytes === 'number' && msg.bytes > 0) {
+          transfer.expectedSamples = Math.ceil(msg.bytes / 4) * 2;
+        }
+        this._touchSdTransferTimer(transfer);
+      }
+    } else if (msg.evt === 'sd_sync_done') {
+      const transfer = this._activeSdTransfer;
+      if (transfer && !transfer.settled && (!msg.file || msg.file === transfer.file)) {
+        this._completeSdTransfer(transfer);
+      }
     }
   }
 }

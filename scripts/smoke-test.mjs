@@ -13,7 +13,8 @@ async function runSmoke() {
     indexContextMd: indexMd,
     forceMode: 'normal',
   });
-  console.log('  -> Classified intent:', agyRes.intent, '| Repo:', agyRes.agyCommand?.targetRepo, '| Reason:', agyRes.intentReason);
+  console.log('  -> Classified intent:', agyRes.intent, '| Provider:', agyRes.provider, '| Repo:', agyRes.agyCommand?.targetRepo, '| Reason:', agyRes.intentReason);
+  assert.equal(agyRes.provider, 'llm', 'Live-provider smoke test requires live LLM response (got heuristic fallback)');
   assert.equal(agyRes.intent, 'AGY_COMMAND');
   assert.equal(agyRes.agyCommand?.targetRepo, 'the41220-tech/controlbyvoice');
 
@@ -23,7 +24,8 @@ async function runSmoke() {
     indexContextMd: indexMd,
     forceMode: 'normal',
   });
-  console.log('  -> Classified intent:', delRes.intent, '| Assignee:', delRes.delegations?.[0]?.assignee);
+  console.log('  -> Classified intent:', delRes.intent, '| Provider:', delRes.provider, '| Assignee:', delRes.delegations?.[0]?.assignee);
+  assert.equal(delRes.provider, 'llm', 'Live-provider smoke test requires live LLM response (got heuristic fallback)');
   assert.equal(delRes.intent, 'DELEGATION');
   assert.ok(delRes.delegations.length >= 1);
 

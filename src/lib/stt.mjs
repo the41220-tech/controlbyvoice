@@ -6,6 +6,23 @@ import { recordSpend } from './budget.mjs';
  * 1) Groq Whisper Turbo ($0.04/hr ~= 56 KRW/hr) when GROQ_API_KEY is set
  * 2) PleumRouter Whisper Turbo (returns exact `cost.krw`) when PLEUM_API_KEY / BV_LLM_FALLBACK_API_KEY is set
  */
+function estimateSubmittedAudioSeconds(audioBuffer, durationSec) {
+  if (
+    Buffer.isBuffer(audioBuffer) &&
+    audioBuffer.length >= 44 &&
+    audioBuffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    audioBuffer.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    const byteRate = audioBuffer.readUInt32LE(28) || 32000;
+    const pcmBytes = Math.max(0, audioBuffer.length - 44);
+    return Math.max(0.5, pcmBytes / byteRate);
+  }
+  if (Number.isFinite(durationSec) && durationSec > 0) {
+    return durationSec;
+  }
+  return Math.max(1, audioBuffer.length / 32000);
+}
+
 export async function transcribeAudioBuffer({
   audioBuffer,
   mimeType = 'audio/wav',
@@ -46,6 +63,11 @@ export async function transcribeAudioBuffer({
   let lastError = null;
   for (const p of providers) {
     try {
+      const parsedUrl = new URL(p.url);
+      if (parsedUrl.protocol !== 'https:') {
+        throw new Error(`${p.name} STT base URL must use HTTPS`);
+      }
+
       const form = new FormData();
       const blob = new Blob([audioBuffer], { type: mimeType });
       form.append('file', blob, fileName);
@@ -54,8 +76,10 @@ export async function transcribeAudioBuffer({
       form.append('prompt', promptHint);
 
       const started = Date.now();
-      const res = await fetch(p.url, {
+      const res = await fetch(parsedUrl, {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(45_000),
         headers: { Authorization: `Bearer ${p.apiKey}` },
         body: form,
       });
@@ -66,21 +90,28 @@ export async function transcribeAudioBuffer({
       }
 
       const data = await res.json();
+      if (typeof data?.text !== 'string') {
+        throw new Error(`${p.name} STT response missing text string`);
+      }
       const latencyMs = Date.now() - started;
-      const text = (data.text || '').trim();
+      const text = data.text.trim();
 
-      // Calculate KRW cost: exact from PleumRouter `cost.krw`, or $0.04/hr (~56 KRW/hr) on Groq
-      const estSec = durationSec > 0 ? durationSec : Math.max(1, audioBuffer.length / 32000);
+      // Calculate KRW cost from submitted audio duration: exact from PleumRouter `cost.krw`, or $0.04/hr on Groq
+      const estSec = estimateSubmittedAudioSeconds(audioBuffer, durationSec);
       const usd = data.cost?.usd ?? (p.name === 'groq' ? (estSec / 3600) * 0.04 : 0);
       const krw = data.cost?.krw ?? Number((usd * 1380).toFixed(2));
 
-      recordSpend({
-        kind: 'stt',
-        krw,
-        usd,
-        audioSeconds: estSec,
-        model: `${p.name}:${p.model}`,
-      });
+      try {
+        recordSpend({
+          kind: 'stt',
+          krw,
+          usd,
+          audioSeconds: estSec,
+          model: `${p.name}:${p.model}`,
+        });
+      } catch {
+        // Keep successful transcript even if local ledger write fails
+      }
 
       return {
         text,

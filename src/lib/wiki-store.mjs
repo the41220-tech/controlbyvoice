@@ -72,11 +72,22 @@ function copyDirRecursive(src, dest) {
   }
 }
 
+const ALLOWED_AUDIO_EXTS = new Set(['wav', 'webm', 'ogg', 'm4a', 'mp3']);
+
 export class WikiStore {
   constructor() {
     this.entriesFile = path.join(WIKI_MIRROR_DIR, '_inbox', 'entries-index.json');
     this.initialized = false;
     this.listeners = new Set();
+    this._graphCache = null;
+    driveSync.onPull(() => {
+      this.invalidateGraphCache();
+      this._emit('drive_pulled', {});
+    });
+  }
+
+  invalidateGraphCache() {
+    this._graphCache = null;
   }
 
   onEvent(fn) {
@@ -120,12 +131,25 @@ export class WikiStore {
     ]);
 
     // Seed any missing foundational Karpathy 3-Layer files
+    const indexPath = path.join(WIKI_MIRROR_DIR, 'index.md');
+    const hadIndexBeforeSeed = fs.existsSync(indexPath);
     copyDirRecursive(CONFIG.seedDir, WIKI_MIRROR_DIR);
+    if (!hadIndexBeforeSeed && CONFIG.defaultGithubRepo && fs.existsSync(indexPath)) {
+      const seededIdx = fs.readFileSync(indexPath, 'utf8');
+      if (seededIdx.includes('`the41220-tech/controlbyvoice`') && CONFIG.defaultGithubRepo !== 'the41220-tech/controlbyvoice') {
+        fs.writeFileSync(
+          indexPath,
+          seededIdx.replace('`the41220-tech/controlbyvoice`', `\`${CONFIG.defaultGithubRepo}\``),
+          'utf8'
+        );
+      }
+    }
 
     if (!fs.existsSync(this.entriesFile)) {
       fs.writeFileSync(this.entriesFile, JSON.stringify({ entries: [] }, null, 2));
     }
 
+    this._graphCache = null;
     this.initialized = true;
   }
 
@@ -141,7 +165,19 @@ export class WikiStore {
 
   _saveEntries(entries) {
     fs.mkdirSync(path.dirname(this.entriesFile), { recursive: true });
-    fs.writeFileSync(this.entriesFile, JSON.stringify({ entries }, null, 2));
+    const tmp = `${this.entriesFile}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ entries }, null, 2), 'utf8');
+      fs.renameSync(tmp, this.entriesFile);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      }
+    }
   }
 
   readWikiFile(relPath) {
@@ -151,11 +187,12 @@ export class WikiStore {
     return fs.readFileSync(abs, 'utf8');
   }
 
-  async writeWikiFile(relPath, content, syncToDrive = true) {
-    const clean = this._sanitizeRelPath(relPath);
+  async writeWikiFile(relPath, content, syncToDrive = true, { allowInbox = false } = {}) {
+    const clean = this._sanitizeRelPath(relPath, { forbidInbox: !allowInbox });
     const abs = path.join(WIKI_MIRROR_DIR, clean);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content, 'utf8');
+    this.invalidateGraphCache();
     if (syncToDrive) {
       driveSync.enqueuePush([clean]);
     }
@@ -163,10 +200,15 @@ export class WikiStore {
     return clean;
   }
 
-  _sanitizeRelPath(relPath) {
+  _sanitizeRelPath(relPath, { forbidInbox = false } = {}) {
     const normalized = path.posix.normalize(String(relPath || '').replace(/\\/g, '/')).replace(/^\/+/, '');
-    if (normalized.startsWith('..') || normalized.includes('/../')) {
+    const root = path.resolve(WIKI_MIRROR_DIR);
+    const abs = path.resolve(WIKI_MIRROR_DIR, normalized);
+    if (!normalized || (abs !== root && !abs.startsWith(root + path.sep))) {
       throw new Error('허용되지 않는 위키 경로입니다.');
+    }
+    if (forbidInbox && (normalized === '_inbox' || normalized.startsWith('_inbox/'))) {
+      throw new Error('_inbox 내부 경로는 직접 편집할 수 없습니다.');
     }
     return normalized;
   }
@@ -206,15 +248,17 @@ export class WikiStore {
     const entryId = `REC-${compactStamp}-${shortId}`;
     const slug = safeSlug(classification.title);
 
-    // Optional local audio clip cache for playback in Studio
+    // Optional local audio clip cache for playback in Studio (strictly allowlisted audio extensions)
     let audioFileName = null;
     if (audioBuffer && audioBuffer.length > 0) {
-      audioFileName = `${entryId}.${audioExt}`;
+      const normalizedExt = String(audioExt || '').toLowerCase().replace(/^\./, '');
+      const safeExt = ALLOWED_AUDIO_EXTS.has(normalizedExt) ? normalizedExt : 'wav';
+      audioFileName = `${entryId}.${safeExt}`;
       fs.writeFileSync(path.join(AUDIO_CACHE_DIR, audioFileName), audioBuffer);
     }
 
     // 1. Layer 1 — Immutable Raw Transcript (`raw/RAW-...md`)
-    const rawBaseName = `RAW-${compactStamp}-${slug}`;
+    const rawBaseName = `RAW-${compactStamp}-${slug}-${shortId}`;
     const rawRelPath = `raw/${rawBaseName}.md`;
     const rawMd = `---
 id: ${entryId}
@@ -447,6 +491,7 @@ ${actionItemsMd}${delegationsMd}${agySectionMd}
     touchedFiles.push('log.md', 'index.md');
 
     // 7. Push all touched files asynchronously to Google Drive `Trio/`
+    this.invalidateGraphCache();
     driveSync.enqueuePush(touchedFiles);
     this._emit('entry_ingested', entryRecord);
 
@@ -469,7 +514,8 @@ ${actionItemsMd}${delegationsMd}${agySectionMd}
     const cur = this.readWikiFile('index.md') || '';
     // Preserve Section 1 (user-editable GitHub repo routing table!) up to "## 2."
     let topSection = cur;
-    const sec2Idx = cur.indexOf('## 2.');
+    const sec2Match = cur.match(/^## 2\./m);
+    const sec2Idx = sec2Match ? sec2Match.index : -1;
     if (sec2Idx > 0) {
       topSection = cur.slice(0, sec2Idx).trimEnd();
     } else {
@@ -534,10 +580,16 @@ ${byIntent('REFLECTION')}
     const entry = entries.find((e) => e.id === entryId);
     if (!entry) throw new Error('해당 녹음 항목을 찾을 수 없습니다.');
 
-    const oldWikiPath = entry.wikiPath;
+    const oldWikiPath = this._sanitizeRelPath(entry.wikiPath);
+    const isPromotingToAgy = newIntent === 'AGY_COMMAND' && !entry.agyCommand;
+    if (isPromotingToAgy && !entry.cmdId) {
+      entry.cmdId = `CMD-${entry.id.replace(/^REC-/, '')}`;
+    }
     const newDir = INTENT_DIRS[newIntent];
-    const baseName = path.posix.basename(oldWikiPath);
-    const newWikiPath = `${newDir}/${baseName}`;
+    const baseName = (newIntent === 'AGY_COMMAND' && entry.cmdId)
+      ? `${entry.cmdId}.md`
+      : path.posix.basename(oldWikiPath);
+    const newWikiPath = this._sanitizeRelPath(`${newDir}/${baseName}`);
 
     if (oldWikiPath !== newWikiPath && fs.existsSync(path.join(WIKI_MIRROR_DIR, oldWikiPath))) {
       const content = fs.readFileSync(path.join(WIKI_MIRROR_DIR, oldWikiPath), 'utf8')
@@ -545,6 +597,7 @@ ${byIntent('REFLECTION')}
       fs.mkdirSync(path.join(WIKI_MIRROR_DIR, newDir), { recursive: true });
       fs.writeFileSync(path.join(WIKI_MIRROR_DIR, newWikiPath), content, 'utf8');
       fs.unlinkSync(path.join(WIKI_MIRROR_DIR, oldWikiPath));
+      driveSync.enqueueTrash([oldWikiPath]);
     }
 
     entry.intent = newIntent;
@@ -554,10 +607,27 @@ ${byIntent('REFLECTION')}
 
     const touched = [newWikiPath, '_inbox/entries-index.json', 'index.md'];
 
-    // If newly promoted to AGY_COMMAND and not yet queued, create command ticket!
-    if (newIntent === 'AGY_COMMAND' && !entry.agyCommand) {
-      const cmdId = `CMD-${entry.id.replace(/^REC-/, '')}`;
-      entry.cmdId = cmdId;
+    // Update retained ticket's wikiPath when an entry with an existing cmdId moves (#12)
+    if (entry.cmdId && !isPromotingToAgy) {
+      const existingCmdRel = this._sanitizeRelPath(`_inbox/commands/${entry.cmdId}.json`);
+      const existingCmdAbs = path.join(WIKI_MIRROR_DIR, existingCmdRel);
+      if (fs.existsSync(existingCmdAbs)) {
+        try {
+          const existingTicket = JSON.parse(fs.readFileSync(existingCmdAbs, 'utf8'));
+          if (existingTicket && typeof existingTicket === 'object' && !Array.isArray(existingTicket)) {
+            existingTicket.wikiPath = newWikiPath;
+            fs.writeFileSync(existingCmdAbs, JSON.stringify(existingTicket, null, 2), 'utf8');
+            touched.push(existingCmdRel);
+          }
+        } catch {
+          // Ignore malformed legacy ticket
+        }
+      }
+    }
+
+    // If newly promoted to AGY_COMMAND and not yet queued, create command ticket! (#13)
+    if (isPromotingToAgy) {
+      const cmdId = entry.cmdId;
       const ticket = {
         id: cmdId,
         entryId: entry.id,
@@ -575,7 +645,7 @@ ${byIntent('REFLECTION')}
         rawPath: entry.rawPath,
         result: null,
       };
-      const cmdRel = `_inbox/commands/${cmdId}.json`;
+      const cmdRel = this._sanitizeRelPath(`_inbox/commands/${cmdId}.json`);
       fs.writeFileSync(path.join(WIKI_MIRROR_DIR, cmdRel), JSON.stringify(ticket, null, 2), 'utf8');
       entry.agyCommand = {
         id: cmdId,
@@ -592,6 +662,7 @@ ${byIntent('REFLECTION')}
 
     this._saveEntries(entries);
     this._refreshIndexMd(entries);
+    this.invalidateGraphCache();
     driveSync.enqueuePush(touched);
     this._emit('entry_updated', entry);
     return entry;
@@ -627,7 +698,10 @@ ${byIntent('REFLECTION')}
     for (const name of fs.readdirSync(cmdDir)) {
       if (!name.endsWith('.json')) continue;
       try {
-        tickets.push(JSON.parse(fs.readFileSync(path.join(cmdDir, name), 'utf8')));
+        const parsed = JSON.parse(fs.readFileSync(path.join(cmdDir, name), 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string') {
+          tickets.push(parsed);
+        }
       } catch {
         // Ignore partial JSON
       }
@@ -712,7 +786,10 @@ ${byIntent('REFLECTION')}
   }
 
   buildKnowledgeGraph() {
+    if (this._graphCache) return this._graphCache;
+
     const files = this.listWikiTree();
+    const nodesByPath = new Map();
     const nodesByName = new Map();
     const nodes = [];
     const edges = [];
@@ -731,47 +808,58 @@ ${byIntent('REFLECTION')}
 
     for (const f of files) {
       const node = {
-        id: f.name,
+        id: f.path,
         label: f.name,
         path: f.path,
         group: classifyNodeGroup(f.path),
       };
       nodes.push(node);
-      nodesByName.set(f.name.toLowerCase(), node);
+      nodesByPath.set(f.path.toLowerCase(), node);
+      nodesByPath.set(f.path.replace(/\.md$/i, '').toLowerCase(), node);
+      if (!nodesByName.has(f.name.toLowerCase())) {
+        nodesByName.set(f.name.toLowerCase(), node);
+      }
     }
 
-    const backlinks = {};
+    const backlinks = Object.create(null);
     for (const f of files) {
       const rawContent = this.readWikiFile(f.path) || '';
       const content = rawContent.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
       const matches = [...content.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)];
-      const seenTargets = new Set();
+      const seenTargetIds = new Set();
       for (const m of matches) {
-        const targetRaw = m[1].trim();
+        const targetRaw = m[1].trim().replace(/\\/g, '/').replace(/^\/+/, '');
         const targetKey = targetRaw.toLowerCase();
-        if (!targetRaw || seenTargets.has(targetKey) || targetKey === f.name.toLowerCase()) continue;
-        seenTargets.add(targetKey);
+        if (!targetRaw) continue;
 
-        let targetNode = nodesByName.get(targetKey);
+        let targetNode = nodesByPath.get(targetKey) || nodesByName.get(targetKey);
         if (!targetNode) {
           // Uncreated stub node (Karpathy wiki forward-link pattern!)
-          targetNode = {
-            id: targetRaw,
-            label: targetRaw,
-            path: null,
-            group: 'stub',
-          };
-          nodes.push(targetNode);
-          nodesByName.set(targetKey, targetNode);
+          const stubId = `stub:${targetKey}`;
+          targetNode = nodesByPath.get(stubId);
+          if (!targetNode) {
+            targetNode = {
+              id: stubId,
+              label: targetRaw,
+              path: null,
+              group: 'stub',
+            };
+            nodes.push(targetNode);
+            nodesByPath.set(stubId, targetNode);
+          }
         }
 
-        edges.push({ source: f.name, target: targetNode.id });
+        if (targetNode.id === f.path || seenTargetIds.has(targetNode.id)) continue;
+        seenTargetIds.add(targetNode.id);
+
+        edges.push({ source: f.path, target: targetNode.id });
         if (!backlinks[targetNode.id]) backlinks[targetNode.id] = [];
         backlinks[targetNode.id].push({ from: f.name, path: f.path });
       }
     }
 
-    return { nodes, edges, backlinks };
+    this._graphCache = { nodes, edges, backlinks };
+    return this._graphCache;
   }
 }
 
