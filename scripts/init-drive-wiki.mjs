@@ -40,6 +40,11 @@ async function main() {
   }
 
   for (const file of SEED_FILES) {
+    const existingId = await driveSync.findRemoteFileId(file);
+    if (existingId) {
+      console.log(`  [exists] ${file} -> ${existingId} (preserved remote file)`);
+      continue;
+    }
     const id = await driveSync.pushFile(file);
     console.log(`  [file]   ${file} -> ${id}`);
   }

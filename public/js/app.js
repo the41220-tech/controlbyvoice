@@ -1,4 +1,4 @@
-import { M5BleClient } from './ble-client.js';
+import { M5BleClient, sliceLargeWavBlob } from './ble-client.js';
 import { WebMicRecorder } from './audio-recorder.js';
 import { WikiGraphRenderer } from './graph-view.js';
 
@@ -12,9 +12,13 @@ const state = {
   currentWikiPath: 'index.md',
   currentWikiContent: '',
   editingWiki: false,
-  rollingTranscriptParts: [],
+  rollingSession: null,
   accessToken: localStorage.getItem('cbv_token') || '',
 };
+
+let eventSource = null;
+let rollingSessionSeq = 0;
+const activeAudioObjectUrls = [];
 
 // --- Toast & Formatting Helpers ---
 let toastTimer = null;
@@ -40,23 +44,75 @@ function formatTimer(sec) {
   return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
-async function apiFetch(url, options = {}) {
+function connectEventStream() {
+  if (eventSource) {
+    try {
+      eventSource.close();
+    } catch {
+      // Ignore close error
+    }
+    eventSource = null;
+  }
+  const sseUrl = state.accessToken
+    ? `/api/events?token=${encodeURIComponent(state.accessToken)}`
+    : '/api/events';
+  const es = new EventSource(sseUrl);
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type && msg.type !== 'connected') {
+        refreshAllData().catch(() => {});
+      }
+    } catch {
+      // Ignore heartbeat
+    }
+  };
+  eventSource = es;
+}
+
+function promptAndSaveAccessToken() {
+  const entered = window.prompt('서버 액세스 토큰(CBV_ACCESS_TOKEN)을 입력해 주세요:') || '';
+  if (!entered.trim()) return false;
+  state.accessToken = entered.trim();
+  localStorage.setItem('cbv_token', state.accessToken);
+  connectEventStream();
+  return true;
+}
+
+async function apiFetch(url, options = {}, _retried = false) {
   const headers = new Headers(options.headers || {});
   if (state.accessToken) {
     headers.set('x-cbv-token', state.accessToken);
   }
   const res = await fetch(url, { ...options, headers });
-  if (res.status === 401) {
-    const entered = window.prompt('서버 액세스 토큰(CBV_ACCESS_TOKEN)을 입력해 주세요:') || '';
-    if (entered) {
-      state.accessToken = entered.trim();
-      localStorage.setItem('cbv_token', state.accessToken);
-      return apiFetch(url, options);
-    }
+  if (res.status === 401 && !_retried && promptAndSaveAccessToken()) {
+    return apiFetch(url, options, true);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
+}
+
+async function fetchAuthenticatedAudioUrl(audioFileName, _retried = false) {
+  const headers = new Headers();
+  if (state.accessToken) {
+    headers.set('x-cbv-token', state.accessToken);
+  }
+  const res = await fetch(`/api/audio/${encodeURIComponent(audioFileName)}`, { headers });
+  if (res.status === 401 && !_retried && promptAndSaveAccessToken()) {
+    return fetchAuthenticatedAudioUrl(audioFileName, true);
+  }
+  if (!res.ok) {
+    throw new Error(`오디오 로드 실패 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  activeAudioObjectUrls.push(objUrl);
+  return objUrl;
 }
 
 // --- Offline IndexedDB Audio Queue (Never lose a street recording in subway tunnels!) ---
@@ -81,6 +137,15 @@ async function enqueueOfflineClip(clip) {
   });
 }
 
+function deleteOfflineClip(db, id) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('clips', 'readwrite');
+    tx.objectStore('clips').delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 async function flushOfflineQueue() {
   try {
     const db = await openOfflineDb();
@@ -90,19 +155,22 @@ async function flushOfflineQueue() {
       req.onsuccess = () => resolve(req.result || []);
       req.onerror = () => resolve([]);
     });
+    let flushedCount = 0;
     for (const c of clips) {
-      await uploadAudioToServer(c.blob, {
+      const ok = await uploadAudioToServer(c.blob, {
         mode: c.mode,
         source: c.source,
         durationSec: c.durationSec,
+        tailDurationSec: c.tailDurationSec,
         prefilledTranscript: c.prefilledTranscript || '',
         allowOfflineFallback: false,
       });
-      const tx = db.transaction('clips', 'readwrite');
-      tx.objectStore('clips').delete(c.id);
+      if (!ok) continue;
+      await deleteOfflineClip(db, c.id);
+      flushedCount++;
     }
-    if (clips.length > 0) {
-      showToast(`오프라인 대기 녹음 ${clips.length}건을 서버 및 위키에 반영했습니다.`);
+    if (flushedCount > 0) {
+      showToast(`오프라인 대기 녹음 ${flushedCount}건을 서버 및 위키에 반영했습니다.`);
     }
   } catch {
     // Will retry on next connectivity event
@@ -230,55 +298,150 @@ function updateBudgetUi(budget) {
 }
 
 // --- Upload & Live Chunk Handlers ---
-async function handleRollingChunk(wavBlob, durationSec) {
-  try {
-    const fd = new FormData();
-    fd.append('audio', wavBlob, 'chunk.wav');
-    fd.append('durationSec', String(durationSec));
-    const res = await apiFetch('/api/ingest/chunk', { method: 'POST', body: fd });
-    if (res.text) {
-      state.rollingTranscriptParts.push(res.text);
-      document.getElementById('label-live-preview').textContent =
-        `실시간 전사 중: ${state.rollingTranscriptParts.join(' ')}`;
+function createRollingSession() {
+  return {
+    id: ++rollingSessionSeq,
+    nextIndex: 0,
+    results: [],
+    pending: [],
+  };
+}
+
+function enqueueRollingChunk(wavBlob, durationSec) {
+  const session = state.rollingSession;
+  if (!session) return;
+  const chunkIdx = session.nextIndex++;
+  const task = (async () => {
+    try {
+      const fd = new FormData();
+      fd.append('audio', wavBlob, `chunk-${chunkIdx}.wav`);
+      fd.append('durationSec', String(durationSec));
+      const res = await apiFetch('/api/ingest/chunk', { method: 'POST', body: fd });
+      session.results[chunkIdx] = { ok: true, text: String(res.text || '').trim() };
+      if (state.rollingSession?.id === session.id) {
+        const orderedText = session.results
+          .filter((r) => r && r.ok && r.text)
+          .map((r) => r.text)
+          .join(' ');
+        if (orderedText) {
+          document.getElementById('label-live-preview').textContent = `실시간 전사 중: ${orderedText}`;
+        }
+      }
+      updateBudgetUi(res.budget);
+    } catch {
+      session.results[chunkIdx] = { ok: false, text: '' };
     }
-    updateBudgetUi(res.budget);
-  } catch {
-    // Final stop upload will still capture audio if chunk failed
+  })();
+  session.pending.push(task);
+}
+
+async function finalizeRollingSession(session, hadRollingChunks) {
+  if (!hadRollingChunks || !session || session.nextIndex === 0) {
+    return { complete: false, prefilled: '' };
   }
+  if (session.pending.length > 0) {
+    await Promise.allSettled(session.pending);
+  }
+  if (session.results.length !== session.nextIndex) {
+    return { complete: false, prefilled: '' };
+  }
+  for (let i = 0; i < session.nextIndex; i++) {
+    if (!session.results[i] || !session.results[i].ok) {
+      return { complete: false, prefilled: '' };
+    }
+  }
+  const prefilled = session.results
+    .map((r) => r.text)
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  return { complete: Boolean(prefilled), prefilled };
 }
 
 async function uploadAudioToServer(
   wavBlob,
-  { mode = 'normal', source = 'web-mic', durationSec = 0, prefilledTranscript = '', allowOfflineFallback = true } = {}
+  {
+    mode = 'normal',
+    source = 'web-mic',
+    durationSec = 0,
+    tailDurationSec = undefined,
+    prefilledTranscript = '',
+    allowOfflineFallback = true,
+  } = {}
 ) {
   document.getElementById('label-live-preview').textContent =
     '전사 및 컨텍스트 정체 판별 중... (Google Drive Trio/ 위키 편찬 중)';
 
+  let data = null;
   try {
+    // Automatically chunk oversized offline WAVs (>9.6 MB PCM ~= 5 min per slice) so long recordings never hit 25MB/35MB limits
+    const slices = await sliceLargeWavBlob(wavBlob, 9_600_000);
+    let combinedPrefilled = String(prefilledTranscript || '').trim();
+    let finalBlob = wavBlob;
+    let finalTailDurationSec = tailDurationSec;
+
+    if (slices.length > 1) {
+      const prefixTexts = combinedPrefilled ? [combinedPrefilled] : [];
+      for (let i = 0; i < slices.length - 1; i++) {
+        document.getElementById('label-live-preview').textContent =
+          `장시간 녹음 분할 전사 중 (${i + 1}/${slices.length})...`;
+        const chunkFd = new FormData();
+        chunkFd.append('audio', slices[i].blob, `${source}-part-${i + 1}.wav`);
+        chunkFd.append('durationSec', String(slices[i].durationSec));
+        const chunkRes = await apiFetch('/api/ingest/chunk', { method: 'POST', body: chunkFd });
+        if (chunkRes.text) prefixTexts.push(String(chunkRes.text).trim());
+        updateBudgetUi(chunkRes.budget);
+      }
+      combinedPrefilled = prefixTexts.filter(Boolean).join(' ').trim();
+      const lastSlice = slices[slices.length - 1];
+      finalBlob = lastSlice.blob;
+      finalTailDurationSec = lastSlice.durationSec;
+    }
+
     const fd = new FormData();
-    fd.append('audio', wavBlob, `${source}-${Date.now()}.wav`);
+    fd.append('audio', finalBlob, `${source}-${Date.now()}.wav`);
     fd.append('mode', mode);
     fd.append('source', source);
     fd.append('durationSec', String(durationSec));
-    if (prefilledTranscript) fd.append('prefilledTranscript', prefilledTranscript);
+    if (finalTailDurationSec !== undefined) {
+      fd.append('tailDurationSec', String(finalTailDurationSec));
+    }
+    if (combinedPrefilled) fd.append('prefilledTranscript', combinedPrefilled);
 
-    const data = await apiFetch('/api/ingest/audio', { method: 'POST', body: fd });
-    updateBudgetUi(data.budget);
-    document.getElementById('label-live-preview').textContent =
-      `완료 [${data.entry.intentLabel}] "${data.entry.title}" — ${data.entry.intentReason}`;
-    showToast(`[${data.entry.intentLabel}] 위키 적재 완료: ${data.entry.title}`);
-    await refreshAllData();
-    return true;
+    data = await apiFetch('/api/ingest/audio', { method: 'POST', body: fd });
   } catch (err) {
-    if (allowOfflineFallback && !navigator.onLine) {
-      await enqueueOfflineClip({ blob: wavBlob, mode, source, durationSec, prefilledTranscript });
-      showToast('오프라인 상태여서 녹음을 폰에 안전하게 보관했습니다. 연결 복구 시 자동 전송됩니다.');
-      return false;
+    const isNonRetryableClientError = err?.status === 400 || err?.status === 422;
+    if (allowOfflineFallback && !isNonRetryableClientError) {
+      try {
+        await enqueueOfflineClip({
+          blob: wavBlob,
+          mode,
+          source,
+          durationSec,
+          tailDurationSec,
+          prefilledTranscript,
+        });
+        showToast('네트워크/서버 응답 지연으로 녹음을 기기에 안전하게 보관했습니다. 복구 시 자동 재전송됩니다.');
+        return false;
+      } catch {
+        // Fall through to error toast if IndexedDB is unavailable
+      }
     }
     document.getElementById('label-live-preview').textContent = `오류: ${err.message}`;
     showToast(`업로드 오류: ${err.message}`);
     return false;
   }
+
+  updateBudgetUi(data.budget);
+  document.getElementById('label-live-preview').textContent =
+    `완료 [${data.entry.intentLabel}] "${data.entry.title}" — ${data.entry.intentReason}`;
+  showToast(`[${data.entry.intentLabel}] 위키 적재 완료: ${data.entry.title}`);
+  try {
+    await refreshAllData();
+  } catch {
+    // Keep confirmed 201 ingestion result separate from post-upload UI refresh errors
+  }
+  return true;
 }
 
 // --- M5Stack BLE & Web Mic Initialization ---
@@ -304,7 +467,7 @@ const bleClient = new M5BleClient({
     sdBtn.style.display = st.sdPending > 0 ? 'inline-flex' : 'none';
   },
   onRemoteStart({ mode }) {
-    state.rollingTranscriptParts = [];
+    state.rollingSession = createRollingSession();
     document.getElementById('dot-ble').classList.add('recording');
     document.getElementById('label-live-preview').textContent =
       mode === 'agy'
@@ -316,25 +479,31 @@ const bleClient = new M5BleClient({
     document.getElementById('label-rec-timer').textContent = formatTimer(elapsedSec);
   },
   onLiveChunk(chunkWav, sec) {
-    handleRollingChunk(chunkWav, sec);
+    enqueueRollingChunk(chunkWav, sec);
   },
-  async onRemoteStop({ wavBlob, fullWavBlob, hadRollingChunks, mode, durationSec, sdFile }) {
+  async onRemoteStop({ wavBlob, fullWavBlob, hadRollingChunks, mode, durationSec, tailDurationSec, sdFile }) {
     document.getElementById('dot-ble').classList.remove('recording');
     document.getElementById('bar-audio-level').style.width = '0%';
-    const prefilled = hadRollingChunks ? state.rollingTranscriptParts.join(' ') : '';
-    const uploadTarget = prefilled ? wavBlob : fullWavBlob;
+    const session = state.rollingSession;
+    state.rollingSession = null;
+
+    const { complete, prefilled } = await finalizeRollingSession(session, hadRollingChunks);
+    const uploadTarget = complete ? wavBlob : fullWavBlob;
     const finalMode = mode === 'agy' || state.agyPriorityMode ? 'agy' : 'normal';
 
     const ok = await uploadAudioToServer(uploadTarget, {
       mode: finalMode,
       source: 'm5-ble',
       durationSec,
-      prefilledTranscript: prefilled,
+      tailDurationSec: complete ? tailDurationSec : durationSec,
+      prefilledTranscript: complete ? prefilled : '',
+      allowOfflineFallback: !sdFile,
     });
     if (ok && sdFile) {
       await bleClient.acknowledgeSyncedFile(sdFile);
+    } else if (!ok && sdFile) {
+      showToast('M5 SD카드(/pending)에 원본이 유지되어 추후 SD 동기화로 재전송할 수 있습니다.');
     }
-    state.rollingTranscriptParts = [];
   },
 });
 
@@ -344,12 +513,19 @@ const webRecorder = new WebMicRecorder({
     document.getElementById('label-rec-timer').textContent = formatTimer(elapsedSec);
   },
   onLiveChunk(chunkWav, sec) {
-    handleRollingChunk(chunkWav, sec);
+    enqueueRollingChunk(chunkWav, sec);
   },
 });
 
 // --- Renderers for the 5 Studio Views ---
 function renderEntriesView() {
+  while (activeAudioObjectUrls.length) {
+    try {
+      URL.revokeObjectURL(activeAudioObjectUrls.pop());
+    } catch {
+      // Ignore revoke error
+    }
+  }
   const container = document.getElementById('container-entries');
   const filtered =
     state.intentFilter === 'ALL'
@@ -393,7 +569,7 @@ function renderEntriesView() {
         : '';
 
       const audioPlayer = e.audioFileName
-        ? `<audio controls preload="none" src="/api/audio/${encodeURIComponent(e.audioFileName)}" style="height: 30px; max-width: 240px;"></audio>`
+        ? `<span class="audio-slot"><button type="button" class="btn" data-play-audio="${escapeHtml(e.audioFileName)}" style="padding:5px 10px; font-size:0.8rem;">▶ 녹음 듣기</button></span>`
         : '';
 
       return `
@@ -691,12 +867,13 @@ function switchTab(tabName, { skipAutoOpen = false } = {}) {
   document.querySelectorAll('.view-pane').forEach((p) => {
     p.classList.toggle('active', p.id === `view-${tabName}`);
   });
-  if (tabName === 'wiki' && !skipAutoOpen) {
-    openWikiDocument(state.currentWikiPath);
-  } else if (tabName === 'graph') {
+  if (tabName === 'graph') {
     loadAndRenderGraph();
-  } else if (tabName !== 'wiki') {
+  } else {
     graphRenderer?.stop();
+    if (tabName === 'wiki' && !skipAutoOpen) {
+      openWikiDocument(state.currentWikiPath);
+    }
   }
 }
 
@@ -758,7 +935,8 @@ function bindUiEvents() {
     const lbl = document.getElementById('label-record-btn');
     if (!webRecorder.isRecording()) {
       try {
-        state.rollingTranscriptParts = [];
+        const nextSession = createRollingSession();
+        state.rollingSession = nextSession;
         await webRecorder.start();
         btn.classList.add('is-recording');
         lbl.textContent = '녹음 종료 및 전송';
@@ -766,24 +944,27 @@ function bindUiEvents() {
           ? '녹음 중 [agy 명령 우선 모드] — 말씀이 끝나면 [녹음 종료]를 누르세요.'
           : '녹음 중 — 회의·메모·사색·전달사항·명령 무엇이든 말씀하세요.';
       } catch (err) {
+        state.rollingSession = null;
         showToast(`마이크 접근 실패: ${err.message}`);
       }
     } else {
       btn.classList.remove('is-recording');
       lbl.textContent = '웹/폰 마이크 녹음';
       document.getElementById('bar-audio-level').style.width = '0%';
+      const session = state.rollingSession;
+      state.rollingSession = null;
       const rec = await webRecorder.stop();
       if (rec && rec.durationSec >= 0.4) {
-        const prefilled = rec.hadRollingChunks ? state.rollingTranscriptParts.join(' ') : '';
-        const targetBlob = prefilled ? rec.tailWavBlob : rec.fullWavBlob;
+        const { complete, prefilled } = await finalizeRollingSession(session, rec.hadRollingChunks);
+        const targetBlob = complete ? rec.tailWavBlob : rec.fullWavBlob;
         await uploadAudioToServer(targetBlob, {
           mode: state.agyPriorityMode ? 'agy' : 'normal',
           source: 'web-mic',
           durationSec: rec.durationSec,
-          prefilledTranscript: prefilled,
+          tailDurationSec: complete ? rec.tailDurationSec : rec.durationSec,
+          prefilledTranscript: complete ? prefilled : '',
         });
       }
-      state.rollingTranscriptParts = [];
     }
   });
 
@@ -808,9 +989,10 @@ function bindUiEvents() {
       const synced = await bleClient.syncAllPendingSdFiles();
       for (const item of synced) {
         const ok = await uploadAudioToServer(item.wavBlob, {
-          mode: 'normal',
+          mode: item.mode === 'agy' || String(item.file || '').includes('REC_AGY_') ? 'agy' : 'normal',
           source: 'm5-sd-sync',
           durationSec: item.durationSec,
+          allowOfflineFallback: false,
         });
         if (ok) await bleClient.acknowledgeSyncedFile(item.file);
       }
@@ -826,7 +1008,6 @@ function bindUiEvents() {
     const input = document.getElementById('input-quick-note');
     const text = input.value.trim();
     if (!text) return;
-    input.value = '';
     try {
       const res = await apiFetch('/api/ingest/text', {
         method: 'POST',
@@ -837,8 +1018,9 @@ function bindUiEvents() {
           source: 'quick-text',
         }),
       });
+      input.value = '';
       showToast(`[${res.entry.intentLabel}] 적재 완료: ${res.entry.title}`);
-      await refreshAllData();
+      await refreshAllData().catch(() => {});
     } catch (err) {
       showToast(err.message);
     }
@@ -850,15 +1032,15 @@ function bindUiEvents() {
     const input = document.getElementById('input-direct-agy');
     const text = input.value.trim();
     if (!text) return;
-    input.value = '';
     try {
       const res = await apiFetch('/api/ingest/text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, mode: 'agy', source: 'agy-console' }),
       });
+      input.value = '';
       showToast(`agy 작업 큐에 등록됨: ${res.entry.title}`);
-      await refreshAllData();
+      await refreshAllData().catch(() => {});
     } catch (err) {
       showToast(err.message);
     }
@@ -975,6 +1157,33 @@ function bindUiEvents() {
 
   // Delegated click & change events across cards and wiki links
   document.body.addEventListener('click', async (e) => {
+    const playBtn = e.target.closest('[data-play-audio]');
+    if (playBtn) {
+      const fileName = playBtn.dataset.playAudio;
+      const slot = playBtn.closest('.audio-slot');
+      playBtn.disabled = true;
+      playBtn.textContent = '로딩 중...';
+      try {
+        const blobUrl = await fetchAuthenticatedAudioUrl(fileName);
+        const audio = document.createElement('audio');
+        audio.controls = true;
+        audio.autoplay = true;
+        audio.src = blobUrl;
+        audio.style.height = '30px';
+        audio.style.maxWidth = '240px';
+        if (slot) {
+          slot.replaceChildren(audio);
+        } else {
+          playBtn.replaceWith(audio);
+        }
+        audio.play().catch(() => {});
+      } catch (err) {
+        playBtn.disabled = false;
+        playBtn.textContent = '▶ 녹음 듣기';
+        showToast(err.message);
+      }
+      return;
+    }
     const wl = e.target.closest('[data-wikilink]');
     if (wl) {
       resolveWikilinkAndOpen(wl.dataset.wikilink);
@@ -1040,20 +1249,7 @@ function bindUiEvents() {
   });
 
   // Real-time Server-Sent Events subscription
-  const sseUrl = state.accessToken
-    ? `/api/events?token=${encodeURIComponent(state.accessToken)}`
-    : '/api/events';
-  const es = new EventSource(sseUrl);
-  es.onmessage = (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      if (msg.type && msg.type !== 'connected') {
-        refreshAllData().catch(() => {});
-      }
-    } catch {
-      // Ignore heartbeat
-    }
-  };
+  connectEventStream();
 }
 
 if ('serviceWorker' in navigator) {

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG, STATE_DIR } from './config.mjs';
+import { CONFIG, STATE_DIR, WIKI_MIRROR_DIR } from './config.mjs';
+import { driveSync } from './drive-sync.mjs';
 
-const LEDGER_FILE = path.join(STATE_DIR, 'budget-ledger.json');
+const LEDGER_REL_PATH = '_inbox/budget-ledger.json';
+const LEDGER_FILE = path.join(WIKI_MIRROR_DIR, LEDGER_REL_PATH);
+const LEGACY_LEDGER_FILE = path.join(STATE_DIR, 'budget-ledger.json');
 
 function currentMonthKey() {
   const now = new Date();
@@ -10,10 +13,13 @@ function currentMonthKey() {
 }
 
 function loadLedger() {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  if (fs.existsSync(LEDGER_FILE)) {
+  fs.mkdirSync(path.dirname(LEDGER_FILE), { recursive: true });
+  const target = fs.existsSync(LEDGER_FILE)
+    ? LEDGER_FILE
+    : (fs.existsSync(LEGACY_LEDGER_FILE) ? LEGACY_LEDGER_FILE : null);
+  if (target) {
     try {
-      return JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'));
+      return JSON.parse(fs.readFileSync(target, 'utf8'));
     } catch {
       // Fall through to clean state
     }
@@ -21,9 +27,27 @@ function loadLedger() {
   return { months: {} };
 }
 
+function finiteNonNegative(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function saveLedger(data) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.writeFileSync(LEDGER_FILE, JSON.stringify(data, null, 2));
+  const dir = path.dirname(LEDGER_FILE);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = `${LEDGER_FILE}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpFile, LEDGER_FILE);
+  } finally {
+    if (fs.existsSync(tmpFile)) {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
 }
 
 export function recordSpend({ kind, krw = 0, usd = 0, audioSeconds = 0, model = '' }) {
@@ -42,13 +66,14 @@ export function recordSpend({ kind, krw = 0, usd = 0, audioSeconds = 0, model = 
     };
   }
   const bucket = ledger.months[key];
-  const safeKrw = Number(krw) || 0;
-  const safeUsd = Number(usd) || 0;
+  const safeKrw = finiteNonNegative(krw);
+  const safeUsd = finiteNonNegative(usd);
+  const safeAudioSec = finiteNonNegative(audioSeconds);
 
   if (kind === 'stt') {
     bucket.sttKrw = Number((bucket.sttKrw + safeKrw).toFixed(2));
     bucket.sttCalls += 1;
-    bucket.audioSeconds = Number((bucket.audioSeconds + (Number(audioSeconds) || 0)).toFixed(1));
+    bucket.audioSeconds = Number((bucket.audioSeconds + safeAudioSec).toFixed(1));
   } else {
     bucket.llmKrw = Number((bucket.llmKrw + safeKrw).toFixed(2));
     bucket.llmCalls += 1;
@@ -57,6 +82,7 @@ export function recordSpend({ kind, krw = 0, usd = 0, audioSeconds = 0, model = 
   bucket.totalUsd = Number((bucket.totalUsd + safeUsd).toFixed(6));
   bucket.updatedAt = new Date().toISOString();
   saveLedger(ledger);
+  driveSync.enqueuePush([LEDGER_REL_PATH]);
   return getMonthlyBudgetStatus();
 }
 

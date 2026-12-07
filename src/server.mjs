@@ -8,6 +8,14 @@ import { transcribeAudioBuffer } from './lib/stt.mjs';
 import { wikiStore } from './lib/wiki-store.mjs';
 import { driveSync } from './lib/drive-sync.mjs';
 
+const AUDIO_MIME_TYPES = {
+  '.wav': 'audio/wav',
+  '.webm': 'audio/webm',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.mp3': 'audio/mpeg',
+};
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -18,11 +26,25 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
-  '.wav': 'audio/wav',
-  '.webm': 'audio/webm',
-  '.ogg': 'audio/ogg',
-  '.m4a': 'audio/mp4',
+  ...AUDIO_MIME_TYPES,
 };
+
+function parseFiniteDuration(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function redactQueryForLog(urlObj) {
+  if (!urlObj.search) return '';
+  const cloned = new URLSearchParams(urlObj.searchParams);
+  for (const key of [...cloned.keys()]) {
+    if (/token|key|secret|auth/i.test(key)) {
+      cloned.set(key, '[REDACTED]');
+    }
+  }
+  const str = cloned.toString();
+  return str ? `?${str}` : '';
+}
 
 function sendJson(res, status, data) {
   const payload = JSON.stringify(data);
@@ -62,17 +84,26 @@ async function parseMultipartRequest(req) {
   return webReq.formData();
 }
 
+function isAuthRequired() {
+  return Boolean(CONFIG.accessToken) || process.env.NODE_ENV === 'production';
+}
+
 function checkAuth(req, urlObj) {
-  if (!CONFIG.accessToken) return true;
+  if (!CONFIG.accessToken) {
+    return process.env.NODE_ENV !== 'production';
+  }
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const headerToken = (req.headers['x-cbv-token'] || '').toString().trim();
-  const queryToken = (urlObj.searchParams.get('token') || '').trim();
-  return (
-    bearer === CONFIG.accessToken ||
-    headerToken === CONFIG.accessToken ||
-    queryToken === CONFIG.accessToken
-  );
+  if (bearer === CONFIG.accessToken || headerToken === CONFIG.accessToken) {
+    return true;
+  }
+  // Query-string token is allowed only for browser EventSource (/api/events)
+  if (req.method === 'GET' && urlObj.pathname === '/api/events') {
+    const queryToken = (urlObj.searchParams.get('token') || '').trim();
+    return queryToken === CONFIG.accessToken;
+  }
+  return false;
 }
 
 const sseClients = new Set();
@@ -96,7 +127,7 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, {
       ok: true,
       service: 'controlbyvoice',
-      authRequired: Boolean(CONFIG.accessToken),
+      authRequired: isAuthRequired(),
       sttModel: CONFIG.sttModel,
       classifierModel: CONFIG.classifierModel,
       sttConfigured: Boolean(CONFIG.groqApiKey || CONFIG.pleumApiKey),
@@ -104,6 +135,10 @@ async function handleApi(req, res, urlObj) {
       budget: getMonthlyBudgetStatus(),
       drive,
     });
+  }
+
+  if (process.env.NODE_ENV === 'production' && !CONFIG.accessToken) {
+    return sendJson(res, 503, { error: '프로덕션 환경에서는 CBV_ACCESS_TOKEN 환경변수 설정이 필수입니다.' });
   }
 
   if (!checkAuth(req, urlObj)) {
@@ -131,7 +166,7 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 400, { error: 'audio 파일 필드가 필요합니다.' });
     }
     const audioBuffer = Buffer.from(await file.arrayBuffer());
-    const durationSec = Number(fd.get('durationSec') || 0);
+    const durationSec = parseFiniteDuration(fd.get('durationSec'));
     const stt = await transcribeAudioBuffer({
       audioBuffer,
       mimeType: file.type || 'audio/wav',
@@ -154,7 +189,10 @@ async function handleApi(req, res, urlObj) {
     const prefilled = String(fd.get('prefilledTranscript') || '').trim();
     const forceMode = String(fd.get('mode') || 'normal').trim() === 'agy' ? 'agy' : 'normal';
     const source = String(fd.get('source') || 'web-mic').trim();
-    const durationSec = Number(fd.get('durationSec') || 0);
+    const durationSec = parseFiniteDuration(fd.get('durationSec'));
+    const tailDurationSec = fd.get('tailDurationSec') !== null
+      ? parseFiniteDuration(fd.get('tailDurationSec'))
+      : (prefilled ? 0 : durationSec);
 
     let audioBuffer = null;
     let audioExt = 'wav';
@@ -164,14 +202,19 @@ async function handleApi(req, res, urlObj) {
       audioBuffer = Buffer.from(await file.arrayBuffer());
       const origName = file.name || 'recording.wav';
       const extMatch = origName.match(/\.([a-z0-9]+)$/i);
-      if (extMatch) audioExt = extMatch[1].toLowerCase();
+      if (extMatch) {
+        const candidateExt = `.${extMatch[1].toLowerCase()}`;
+        if (AUDIO_MIME_TYPES[candidateExt]) {
+          audioExt = extMatch[1].toLowerCase();
+        }
+      }
 
       if (audioBuffer.length > 100) {
         sttResult = await transcribeAudioBuffer({
           audioBuffer,
           mimeType: file.type || 'audio/wav',
           fileName: origName,
-          durationSec,
+          durationSec: tailDurationSec,
           vocabularyHint: wikiStore.getVocabularyHint(),
         });
       }
@@ -240,18 +283,19 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, entry: updated });
   }
 
-  // Audio playback
+  // Audio playback (allowlisted audio MIME types only + nosniff)
   const audioMatch = pathname.match(/^\/api\/audio\/([A-Za-z0-9._-]+)$/);
   if (req.method === 'GET' && audioMatch) {
     const filePath = path.join(AUDIO_CACHE_DIR, audioMatch[1]);
-    if (!fs.existsSync(filePath)) {
+    const ext = path.extname(filePath).toLowerCase();
+    if (!AUDIO_MIME_TYPES[ext] || !fs.existsSync(filePath)) {
       return sendJson(res, 404, { error: '오디오 파일이 없습니다.' });
     }
-    const ext = path.extname(filePath).toLowerCase();
     const stat = fs.statSync(filePath);
     res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'audio/wav',
+      'Content-Type': AUDIO_MIME_TYPES[ext],
       'Content-Length': stat.size,
+      'X-Content-Type-Options': 'nosniff',
     });
     fs.createReadStream(filePath).pipe(res);
     return;
@@ -293,19 +337,20 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (req.method === 'GET' && pathname === '/api/wiki/file') {
-    const relPath = urlObj.searchParams.get('path') || 'index.md';
-    const content = wikiStore.readWikiFile(relPath);
+    const rawRelPath = urlObj.searchParams.get('path') || 'index.md';
+    const cleanPath = wikiStore._sanitizeRelPath(rawRelPath);
+    const content = wikiStore.readWikiFile(cleanPath);
     if (content === null) {
-      return sendJson(res, 404, { error: `문서를 찾을 수 없습니다: ${relPath}` });
+      return sendJson(res, 404, { error: `문서를 찾을 수 없습니다: ${cleanPath}` });
     }
     const graph = wikiStore.buildKnowledgeGraph();
-    const docName = path.posix.basename(relPath, '.md');
+    const docName = path.posix.basename(cleanPath, '.md');
     return sendJson(res, 200, {
-      path: relPath,
+      path: cleanPath,
       name: docName,
       content,
-      driveUrl: driveSync.getDriveUrlForPath(relPath),
-      backlinks: graph.backlinks[docName] || [],
+      driveUrl: driveSync.getDriveUrlForPath(cleanPath),
+      backlinks: graph.backlinks[cleanPath] || [],
     });
   }
 
@@ -373,7 +418,7 @@ export async function startServer(port = CONFIG.port) {
       if (urlObj.pathname.startsWith('/api/')) {
         res.on('finish', () => {
           if (urlObj.pathname !== '/api/events') {
-            console.log(`[API] ${req.method} ${urlObj.pathname}${urlObj.search} -> ${res.statusCode}`);
+            console.log(`[API] ${req.method} ${urlObj.pathname}${redactQueryForLog(urlObj)} -> ${res.statusCode}`);
           }
         });
         await handleApi(req, res, urlObj);

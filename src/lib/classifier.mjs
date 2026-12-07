@@ -22,7 +22,7 @@ function heuristicClassify(transcript, forceMode = 'normal') {
   const lower = t.toLowerCase();
   const isAgy =
     forceMode === 'agy' ||
-    /앤티그래비티|안티그래비티|agy|에이지와이|깃허브|깃헙|pr\s*올려|브랜치|커밋|버그\s*고쳐|코드\s*수정|구현해\s*줘|만들어\s*줘/.test(lower);
+    /앤티그래비티|안티그래비티|\bagy\b|에이지와이|(?:pr|피알)\s*올려|버그\s*고쳐\s*줘|코드\s*수정해\s*줘/.test(lower);
   const isDelegation =
     !isAgy && /전해\s*줘|전달해|달라고\s*해|요청해야|지시해야|말해야겠다|보내라고/.test(lower);
   const isMeeting =
@@ -69,6 +69,7 @@ function heuristicClassify(transcript, forceMode = 'normal') {
           }
         : null,
     costKrw: 0,
+    provider: 'heuristic',
   };
 }
 
@@ -154,8 +155,15 @@ ${indexContextMd.slice(0, 3500)}
 ${transcript}`;
 
   try {
-    const res = await fetch(`${CONFIG.pleumBaseUrl}/chat/completions`, {
+    const endpointUrl = new URL(`${CONFIG.pleumBaseUrl}/chat/completions`);
+    if (endpointUrl.protocol !== 'https:') {
+      throw new Error('Classifier endpoint must use HTTPS');
+    }
+
+    const res = await fetch(endpointUrl, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000),
       headers: {
         Authorization: `Bearer ${CONFIG.pleumApiKey}`,
         'Content-Type': 'application/json',
@@ -176,12 +184,19 @@ ${transcript}`;
     }
 
     const data = await res.json();
-    const rawContent = data.choices?.[0]?.message?.content || '{}';
+    const rawContent = data.choices?.[0]?.message?.content;
+    if (typeof rawContent !== 'string' || !rawContent.trim()) {
+      throw new Error('Classifier returned empty completion content');
+    }
     const parsed = extractJsonObject(rawContent);
 
     const krw = data.cost?.krw ?? 0.2;
     const usd = data.cost?.usd ?? 0.00015;
-    recordSpend({ kind: 'llm', krw, usd, model: CONFIG.classifierModel });
+    try {
+      recordSpend({ kind: 'llm', krw, usd, model: CONFIG.classifierModel });
+    } catch {
+      // Preserve valid LLM classification even if local ledger write fails
+    }
 
     let intent = VALID_INTENTS.includes(parsed.intent) ? parsed.intent : 'MEMO';
     if (forceMode === 'agy') intent = 'AGY_COMMAND';
@@ -193,31 +208,49 @@ ${transcript}`;
       priority: forceMode === 'agy' ? 'urgent' : 'normal',
     } : null);
 
+    const normalizedDelegations = Array.isArray(parsed.delegations)
+      ? parsed.delegations
+          .filter((d) => d && typeof d === 'object' && !Array.isArray(d) && typeof d.task === 'string' && d.task.trim())
+          .map((d) => ({
+            assignee: typeof d.assignee === 'string' && d.assignee.trim() ? d.assignee.trim() : '담당자',
+            task: d.task.trim(),
+            dueHint: typeof d.dueHint === 'string' ? d.dueHint.trim() : '',
+            messageDraft: typeof d.messageDraft === 'string' ? d.messageDraft.trim() : '',
+          }))
+      : [];
+
+    const normalizedCriteria = Array.isArray(agyCmdRaw?.acceptanceCriteria)
+      ? agyCmdRaw.acceptanceCriteria
+          .filter((c) => typeof c === 'string' && c.trim())
+          .map((c) => c.trim())
+      : [];
+
     return {
       intent,
       intentReason: parsed.intentReason || '위키 컨텍스트 기반 자동 판별',
-      confidence: Number(parsed.confidence) || 0.9,
-      title: (parsed.title || transcript.slice(0, 32)).trim(),
-      summary: (parsed.summary || transcript.slice(0, 220)).trim(),
-      keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.filter(Boolean) : [],
-      people: Array.isArray(parsed.people) ? parsed.people.filter(Boolean) : [],
+      confidence: Number.isFinite(Number(parsed.confidence)) ? Number(parsed.confidence) : 0.9,
+      title: (String(parsed.title || '').trim() || transcript.slice(0, 32)).trim(),
+      summary: (String(parsed.summary || '').trim() || transcript.slice(0, 220)).trim(),
+      keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.filter((v) => typeof v === 'string' && v.trim()) : [],
+      people: Array.isArray(parsed.people) ? parsed.people.filter((v) => typeof v === 'string' && v.trim()) : [],
       projects: Array.isArray(parsed.projects) && parsed.projects.length > 0
-        ? parsed.projects.filter(Boolean)
+        ? parsed.projects.filter((v) => typeof v === 'string' && v.trim())
         : [],
-      tags: Array.isArray(parsed.tags) ? parsed.tags.filter(Boolean) : [],
-      actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.filter(Boolean) : [],
-      delegations: Array.isArray(parsed.delegations) ? parsed.delegations : [],
+      tags: Array.isArray(parsed.tags) ? parsed.tags.filter((v) => typeof v === 'string' && v.trim()) : [],
+      actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.filter((v) => typeof v === 'string' && v.trim()) : [],
+      delegations: normalizedDelegations,
       agyCommand: agyCmdRaw
         ? {
-            targetRepo: (agyCmdRaw.targetRepo || CONFIG.defaultGithubRepo).trim(),
-            instruction: (agyCmdRaw.instruction || transcript).trim(),
-            acceptanceCriteria: Array.isArray(agyCmdRaw.acceptanceCriteria) && agyCmdRaw.acceptanceCriteria.length
-              ? agyCmdRaw.acceptanceCriteria
+            targetRepo: String(agyCmdRaw.targetRepo || '').trim() || CONFIG.defaultGithubRepo,
+            instruction: String(agyCmdRaw.instruction || '').trim() || transcript.trim(),
+            acceptanceCriteria: normalizedCriteria.length
+              ? normalizedCriteria
               : ['요청 사항 구현 및 PR/리포트 생성'],
             priority: agyCmdRaw.priority === 'urgent' || forceMode === 'agy' ? 'urgent' : 'normal',
           }
         : null,
       costKrw: krw,
+      provider: 'llm',
     };
   } catch {
     return heuristicClassify(transcript, forceMode);

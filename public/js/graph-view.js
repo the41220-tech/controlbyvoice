@@ -57,22 +57,32 @@ export class WikiGraphRenderer {
     this.start();
   }
 
-  start() {
-    cancelAnimationFrame(this.animId);
+  start(maxTicks = 240) {
+    this.stop();
     let ticks = 0;
     const step = () => {
-      if (ticks < 240 || this.dragNode) {
+      if (!this.canvas.offsetParent) {
+        this.animId = null;
+        return;
+      }
+      if (ticks < maxTicks || this.dragNode) {
         this._simulate();
         ticks++;
+        this._draw();
+        this.animId = requestAnimationFrame(step);
+      } else {
+        this._draw();
+        this.animId = null;
       }
-      this._draw();
-      this.animId = requestAnimationFrame(step);
     };
     step();
   }
 
   stop() {
-    cancelAnimationFrame(this.animId);
+    if (this.animId !== null) {
+      cancelAnimationFrame(this.animId);
+      this.animId = null;
+    }
   }
 
   _simulate() {
@@ -159,19 +169,38 @@ export class WikiGraphRenderer {
     return null;
   }
 
+  _pointerPos(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? this.w / rect.width : 1;
+    const scaleY = rect.height > 0 ? this.h / rect.height : 1;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  }
+
   _bindEvents() {
     let moved = false;
     this.canvas.addEventListener('pointerdown', (e) => {
       moved = false;
-      const n = this._nodeAt(e.offsetX, e.offsetY);
-      if (n) this.dragNode = n;
+      const pos = this._pointerPos(e);
+      const n = this._nodeAt(pos.x, pos.y);
+      if (n) {
+        this.dragNode = n;
+        if (this.animId === null) this.start(120);
+      }
     });
     this.canvas.addEventListener('pointermove', (e) => {
-      this.hoverNode = this._nodeAt(e.offsetX, e.offsetY);
+      const pos = this._pointerPos(e);
+      const prevHover = this.hoverNode;
+      this.hoverNode = this._nodeAt(pos.x, pos.y);
       if (this.dragNode) {
         moved = true;
-        this.dragNode.x = e.offsetX;
-        this.dragNode.y = e.offsetY;
+        this.dragNode.x = Math.max(36, Math.min(this.w - 36, pos.x));
+        this.dragNode.y = Math.max(36, Math.min(this.h - 36, pos.y));
+        if (this.animId === null) this.start(120);
+      } else if (this.hoverNode !== prevHover && this.animId === null) {
+        this._draw();
       }
     });
     window.addEventListener('pointerup', () => {
